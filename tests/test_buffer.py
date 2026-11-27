@@ -543,12 +543,17 @@ class TestFork:
 
         pid = os.fork()
         if pid == 0:  # pragma: no cover - runs in the child, which coverage does not follow
-            inherited = c.buffered
-            c.track("child", user_id="u1")
-            deadline = time.monotonic() + 3
-            while c.buffered and time.monotonic() < deadline:
-                time.sleep(0.01)
-            os._exit(0 if inherited == 0 and c.buffered == 0 else 1)
+            code = 1
+            # An exception must not carry the child on into the rest of the suite.
+            try:
+                inherited = c.buffered
+                c.track("child", user_id="u1")
+                deadline = time.monotonic() + 3
+                while c.buffered and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                code = 0 if inherited == 0 and c.buffered == 0 else 1
+            finally:
+                os._exit(code)
         _, status = os.waitpid(pid, 0)
         wait_until(lambda: c.buffered == 0)
 

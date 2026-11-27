@@ -63,7 +63,8 @@ longer than its own timeout.
 
 A pre-fork server copies the parent's stream state into each worker but not its reader thread, so
 `Intempt.postfork()` starts the flag state and the connection pool over; it also runs by itself
-after `os.fork()` on POSIX. The event buffer's timer thread is not covered by it.
+after `os.fork()` on POSIX. It also starts the event buffer over, empty, with a new timer: events
+queued before the fork are the parent's to send, so a child that kept them would send them twice.
 
 ## Credentials
 
