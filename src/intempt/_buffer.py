@@ -273,6 +273,27 @@ class Buffer:
         with contextlib.suppress(Exception):
             self.flush()
 
+    # -- fork -------------------------------------------------------------
+
+    def postfork(self) -> None:
+        """Start a forked child's buffer over, empty.
+
+        The queue is the parent's: the parent still holds and sends those events, so a child that
+        kept them would send each one twice. Flushing them before the fork was rejected because it
+        would put network I/O, bounded only by the request timeout, inside every ``fork()``. The
+        timer object is dropped, not cancelled, since its thread does not exist here, and while it
+        is set no flush is ever scheduled again. The locks are new because a thread that held one
+        at the fork does not exist here to release it. A closed buffer stays closed.
+        """
+        self._lock = threading.Lock()
+        self._drain_lock = threading.RLock()
+        self._timer = None
+        self._queue = []
+        self._reported_unreached = set()
+        self._holding = False
+        self._in_flight = 0
+        self._close_deadline = None
+
     # -- timer ------------------------------------------------------------
 
     def _schedule_flush(self) -> None:

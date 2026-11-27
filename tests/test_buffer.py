@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
+import threading
 import time
 
 import pytest
 
 from intempt import BatchOptions, IntemptApiError
 from intempt._buffer import Buffer
-from tests.conftest import Reply
+from tests.conftest import Reply, wait_until
 
 
 def event(name: str) -> dict:
@@ -451,3 +453,105 @@ class TestDirectModeSendOnce:
             c.track("a", user_id="u1")
 
         assert len(server.requests) == 1
+
+
+class TestFork:
+    """A pre-fork server (gunicorn/uWSGI preload, multiprocessing) hands each worker a copy of the
+    parent's buffer: its queue, its locks and a timer whose thread did not survive the fork."""
+
+    def test_postfork_leaves_the_parents_queue_to_the_parent(self):
+        sent = scripted()
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=sent)
+        b.enqueue(event("parent"))
+
+        b.postfork()
+        assert b.size == 0
+        b.enqueue(event("child"))
+        b.flush()
+        assert sent.calls == [["child"]]
+
+    def test_postfork_rearms_the_timer(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.enqueue(event("parent"))
+        stale = b._timer
+
+        b.postfork()
+        b.enqueue(event("child"))
+        assert b._timer is not None and b._timer is not stale
+        b.close()
+
+    def test_postfork_replaces_locks_a_vanished_thread_held(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with b._lock, b._drain_lock:
+                held.set()
+                release.wait(3)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        held.wait(3)
+        try:
+            b.postfork()
+            assert b._lock.acquire(timeout=1)
+            b._lock.release()
+            assert b._drain_lock.acquire(timeout=1)
+            b._drain_lock.release()
+        finally:
+            release.set()
+            holder.join()
+
+    def test_postfork_clears_the_parents_send_state(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.enqueue(event("parent"))
+        b._reported_unreached.add(1)
+        b._holding = True
+        b._in_flight = 1
+        b._close_deadline = 0.0
+
+        b.postfork()
+        assert (b._reported_unreached, b._holding, b._in_flight, b._close_deadline) == (
+            set(),
+            False,
+            0,
+            None,
+        )
+
+    def test_a_closed_buffer_stays_closed_after_a_fork(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.close()
+
+        b.postfork()
+        assert b.enqueue(event("child")) is False
+        assert b._timer is None
+
+    def test_client_postfork_starts_the_buffer_over(self, batched, server):
+        c = batched()
+        c.track("parent", user_id="u1")
+
+        c.postfork()
+        assert c.buffered == 0
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+    def test_a_forked_child_flushes_on_its_own_timer_and_sends_each_event_once(
+        self, batched, server
+    ):
+        c = batched(batch=BatchOptions(size=10, flush_ms=200, max_queue=100, flush_on_exit=False))
+        c.track("parent", user_id="u1")
+
+        pid = os.fork()
+        if pid == 0:  # pragma: no cover - runs in the child, which coverage does not follow
+            inherited = c.buffered
+            c.track("child", user_id="u1")
+            deadline = time.monotonic() + 3
+            while c.buffered and time.monotonic() < deadline:
+                time.sleep(0.01)
+            os._exit(0 if inherited == 0 and c.buffered == 0 else 1)
+        _, status = os.waitpid(pid, 0)
+        wait_until(lambda: c.buffered == 0)
+
+        assert os.waitstatus_to_exitcode(status) == 0
+        names = sorted(e["name"] for r in server.requests for e in r.body["track"])
+        assert names == ["child", "parent"]

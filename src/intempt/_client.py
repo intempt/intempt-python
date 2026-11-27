@@ -165,10 +165,6 @@ class Intempt:
         self._sleep = time.sleep
         self._flags = Flags(self._transport, lambda: self._config)
         self._chooser = Choose(self._transport, lambda: self._config)
-        if hasattr(os, "register_at_fork"):
-            # A weak reference: the hook outlives the client, and must not keep it alive.
-            ref = weakref.ref(self)
-            os.register_at_fork(after_in_child=lambda: _postfork(ref))
 
         self._buffer: Buffer | None = None
         if self._config.batch is not None:
@@ -179,6 +175,12 @@ class Intempt:
                 send=self._send,
                 report=self._report_delivery_failure,
             )
+
+        if hasattr(os, "register_at_fork"):
+            # A weak reference: the hook outlives the client, and must not keep it alive. Registered
+            # last, because postfork() reads every part above.
+            ref = weakref.ref(self)
+            os.register_at_fork(after_in_child=lambda: _postfork(ref))
 
         self.consent = Consent(self)
         self.ecommerce = Ecommerce(self)
@@ -424,10 +426,13 @@ class Intempt:
         state but not its reader thread, so it would trust cached answers no stream can drop any
         more, and it shares the parent's pooled sockets. This starts both over; the child's stream
         opens on its next flag read. On POSIX it also runs by itself after ``os.fork()``, so
-        calling it again is harmless. The event buffer's timer thread is not covered.
+        calling it again is harmless. The event buffer starts empty: events queued before the fork
+        are the parent's to send.
         """
         self._transport.postfork()
         self._flags.postfork()
+        if self._buffer is not None:
+            self._buffer.postfork()
 
     # -- privacy ----------------------------------------------------------
 

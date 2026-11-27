@@ -54,6 +54,15 @@ would then return only the default.
 - **`flag_timeout`** option, settable with `set_config`.
 - `FlagContext.session_id` is sent on `/flags/evaluate` and `/flags/expose`.
 
+### Fixed
+
+- **A batching client survives a fork.** A client made before `os.fork()` (gunicorn or
+  uWSGI preload, `multiprocessing`) gave each child a buffer whose flush timer was dead, so
+  the child auto-flushed nothing, could block on a lock a parent thread held, and its
+  `flush()` re-sent the events the parent had queued. `postfork()`, which also runs by
+  itself after `os.fork()` on POSIX, now starts the child's buffer empty with new locks and
+  a new timer; events queued before the fork are sent by the parent only.
+
 ## 3.1.0 — unreleased
 
 ### Added
