@@ -83,6 +83,26 @@ class TestImport:
         )
         assert done.returncode == 0, done.stderr
 
+    def test_a_lazy_name_loads_its_module_on_first_use(self):
+        # In-process every lazy name was resolved when conftest imported Intempt, so __getattr__
+        # never runs again here; only a fresh interpreter exercises it.
+        script = textwrap.dedent(
+            """
+            import importlib, sys
+            import intempt
+            for name, module in intempt._LAZY.items():
+                assert name not in vars(intempt), name
+                value = getattr(intempt, name)
+                assert value is getattr(importlib.import_module("intempt" + module), name), name
+                assert vars(intempt)[name] is value, name
+            """
+        )
+        env = {**os.environ, "PYTHONPATH": str(Path(intempt.__file__).resolve().parent.parent)}
+        done = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30
+        )
+        assert done.returncode == 0, done.stderr
+
     def test_every_exported_name_resolves(self):
         for name in intempt.__all__:
             assert getattr(intempt, name) is not None
