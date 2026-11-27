@@ -84,7 +84,7 @@ with IntemptFlags(
 ```
 
 It takes the same options as `Intempt` except the tracking ones (`batch`,
-`max_request_events`, `on_delivery_failure`), which it refuses. `close()` returns `None`.
+`max_request_events`, `max_concurrent_requests`, `on_delivery_failure`), which it refuses. `close()` returns `None`.
 
 ## Identifiers
 

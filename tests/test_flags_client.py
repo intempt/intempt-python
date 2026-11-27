@@ -171,10 +171,20 @@ class TestConfig:
         with pytest.raises(IntemptConfigError, match="api_key"):
             IntemptFlags(org=ORG, project=PROJECT)
 
-    @pytest.mark.parametrize("option", ["batch", "max_request_events", "on_delivery_failure"])
+    @pytest.mark.parametrize(
+        "option",
+        ["batch", "max_request_events", "max_concurrent_requests", "on_delivery_failure"],
+    )
     def test_a_tracking_only_option_is_refused(self, option):
-        with pytest.raises(IntemptConfigError, match=option):
-            IntemptFlags(org=ORG, project=PROJECT, api_key=API_KEY, **{option: None})
+        # A valid value, so the refusal is what raises and not the option's own validation.
+        valid = {
+            "batch": None,
+            "max_request_events": 5,
+            "max_concurrent_requests": 3,
+            "on_delivery_failure": None,
+        }
+        with pytest.raises(IntemptConfigError, match=f"does not send events; remove: {option}$"):
+            IntemptFlags(org=ORG, project=PROJECT, api_key=API_KEY, **{option: valid[option]})
 
     def test_the_refusal_names_every_tracking_option_passed(self):
         with pytest.raises(IntemptConfigError) as raised:
@@ -185,8 +195,19 @@ class TestConfig:
             "IntemptFlags does not send events; remove: batch, max_request_events"
         )
 
-    def test_max_concurrent_requests_bounds_flag_reads_and_is_accepted(self, flags):
-        assert flags(max_concurrent_requests=3) is not None
+    def test_the_refusal_lists_options_in_node_order(self):
+        with pytest.raises(IntemptConfigError) as raised:
+            IntemptFlags(
+                org=ORG,
+                project=PROJECT,
+                api_key=API_KEY,
+                on_delivery_failure=None,
+                max_concurrent_requests=3,
+            )
+        assert str(raised.value) == (
+            "IntemptFlags does not send events; "
+            "remove: max_concurrent_requests, on_delivery_failure"
+        )
 
 
 class TestLifecycle:

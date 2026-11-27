@@ -18,10 +18,15 @@ from ._flag_surface import FlagSurface
 from ._flags import Flags
 from ._transport import Transport
 
-# Node leaves these out of IntemptFlagsConfig. Python refuses them rather than ignoring them, so a
-# caller who expects events to be batched finds out at construction. max_concurrent_requests is
-# not among them: unlike Node's, this transport's request slots bound flag reads too.
-_TRACKING_OPTIONS = ("batch", "max_request_events", "on_delivery_failure")
+# Node leaves exactly these out of IntemptFlagsConfig (Beso 2026-11-27: align with Node, which also
+# drops max_concurrent_requests; flag reads then use the default slot count). Python refuses them
+# rather than ignoring them, so a caller who expects events to be batched finds out at construction.
+_TRACKING_OPTIONS = (
+    "batch",
+    "max_request_events",
+    "max_concurrent_requests",
+    "on_delivery_failure",
+)
 
 
 class IntemptFlags(FlagSurface):
