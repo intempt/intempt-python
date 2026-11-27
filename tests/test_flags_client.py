@@ -176,6 +176,15 @@ class TestConfig:
         with pytest.raises(IntemptConfigError, match=option):
             IntemptFlags(org=ORG, project=PROJECT, api_key=API_KEY, **{option: None})
 
+    def test_the_refusal_names_every_tracking_option_passed(self):
+        with pytest.raises(IntemptConfigError) as raised:
+            IntemptFlags(
+                org=ORG, project=PROJECT, api_key=API_KEY, batch=None, max_request_events=5
+            )
+        assert str(raised.value) == (
+            "IntemptFlags does not send events; remove: batch, max_request_events"
+        )
+
     def test_max_concurrent_requests_bounds_flag_reads_and_is_accepted(self, flags):
         assert flags(max_concurrent_requests=3) is not None
 
