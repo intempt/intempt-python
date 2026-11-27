@@ -67,6 +67,23 @@ retry_after)`. A bad argument or a closed client still raises `IntemptConfigErro
 `recommend()` still raises `IntemptApiError`. The return values in the table above that say
 `None` are `bool` for these write methods.
 
+### Flags only
+
+A backend that only checks flags can use `IntemptFlags`: `Intempt`'s flag methods (`variation`,
+`variation_detail`, the typed variations, `all_flags`, `postfork`) on their own transport, with
+no event buffer, no exit hook, and no import of the tracking code.
+
+```python
+from intempt import FlagContext, IntemptFlags
+
+with IntemptFlags(org="my-org", project="my-project", api_key=os.environ["INTEMPT_API_KEY"]) as flags:
+    if flags.bool_variation("new_checkout", FlagContext(user_id="user@example.com"), False):
+        ...
+```
+
+It takes the same options as `Intempt` except the tracking ones (`batch`,
+`max_request_events`, `on_delivery_failure`), which it refuses. `close()` returns `None`.
+
 ## Identifiers
 
 Every call takes at least one of two, and both are values you already own:

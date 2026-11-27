@@ -53,6 +53,13 @@ would then return only the default.
   On POSIX it also runs by itself after `os.fork()`.
 - **`flag_timeout`** option, settable with `set_config`.
 - `FlagContext.session_id` is sent on `/flags/evaluate` and `/flags/expose`.
+- **`IntemptFlags(**config)`**, the flags-only client, after intempt-node's
+  `IntemptFlagsClient`: `variation`, `variation_detail`, the typed variations, `all_flags`,
+  `postfork`, `close()` and `with`. It builds the transport and the flag cache and stream
+  only: no event buffer, no exit hook, and `from intempt import IntemptFlags` imports none
+  of the tracking modules (the package now loads `Intempt` and the other tracking names on
+  first use). Takes `Intempt`'s options and credential; `batch`, `max_request_events` and
+  `on_delivery_failure` raise `IntemptConfigError`.
 
 ### Fixed
 

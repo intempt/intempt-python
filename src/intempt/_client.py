@@ -7,20 +7,19 @@ Licensed under the Apache License, Version 2.0.
 from __future__ import annotations
 
 import datetime as _dt
-import os
 import time
 import uuid
-import weakref
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, cast
+from typing import Any
 
 from ._buffer import Buffer
 from ._choose import Choice, Choose, ChooseContext
 from ._config import ResolvedConfig, merge_config, resolve_config
 from ._delivery import DeliveryFailure, FlushResult, deliver, event_ids
 from ._errors import IntemptConfigError
-from ._flags import FlagContext, FlagDetail, FlagMap, Flags
+from ._flag_surface import FlagSurface
+from ._flags import FlagContext, Flags
 from ._transport import Transport
 from ._util import chunk, compact, ensure_timestamp, non_blank, require_identifier
 
@@ -149,12 +148,16 @@ class Ecommerce:
         return self._client._track_lines(COMMERCE_EVENTS["ordered"], ids, lines)
 
 
-class Intempt:
+class Intempt(FlagSurface):
     """Server-side Intempt client. Data in, decisions out.
 
     Stateless by design: one instance is safe to share across threads and
     requests for every user, because every call carries its own identifier.
     """
+
+    _closed_message = (
+        "Intempt client is closed. Calls after close() are not sent; create a new client."
+    )
 
     def __init__(self, **options: Any) -> None:
         self._config = resolve_config(**options)
@@ -176,11 +179,7 @@ class Intempt:
                 report=self._report_delivery_failure,
             )
 
-        if hasattr(os, "register_at_fork"):
-            # A weak reference: the hook outlives the client, and must not keep it alive. Registered
-            # last, because postfork() reads every part above.
-            ref = weakref.ref(self)
-            os.register_at_fork(after_in_child=lambda: _postfork(ref))
+        self._register_postfork()
 
         self.consent = Consent(self)
         self.ecommerce = Ecommerce(self)
@@ -326,88 +325,6 @@ class Intempt:
 
     # -- flags ------------------------------------------------------------
 
-    def variation(
-        self, key: str, context: FlagContext, default_value: Any, *, disable_exposure: bool = False
-    ) -> Any:
-        """The value of flag ``key`` for this person, or ``default_value``.
-
-        Reads ``/flags/evaluate``, which records the exposure; ``disable_exposure=True`` reads
-        ``/flags/all`` for this one key instead, which records nothing (a pre-render or prefetch).
-        Never raises except on a closed client (S11).
-        """
-        return self.variation_detail(
-            key, context, default_value, disable_exposure=disable_exposure
-        ).value
-
-    def variation_detail(
-        self, key: str, context: FlagContext, default_value: Any, *, disable_exposure: bool = False
-    ) -> FlagDetail:
-        """The value plus why (INT-7454, F6): the server's reason and answer fields, or
-        ``reason="error"`` with an ``error_code`` when ``default_value`` came back for a known
-        cause, or ``reason="cached"`` when a failed read served the last-known value."""
-        self._assert_open()
-        return self._flags.detail(key, context, default_value, disable_exposure=disable_exposure)
-
-    def all_flags(self, context: FlagContext) -> FlagMap:
-        """Every flag returned for this person, in one call to ``/flags/all``.
-
-        The call records nothing; reading a served key from the map records its exposure once
-        (see :class:`FlagMap`), so a page that prefetches twelve flags and shows one exposes one.
-        """
-        self._assert_open()
-        return self._flags.all(context)
-
-    # A typed read is ``variation`` with a typed default: the default's type is the expected type,
-    # so a wrong-typed value comes back as the default and is never coerced (bool("false") is
-    # True). The casts carry that guarantee to mypy; they convert nothing.
-
-    def bool_variation(
-        self,
-        key: str,
-        context: FlagContext,
-        default_value: bool,
-        *,
-        disable_exposure: bool = False,
-    ) -> bool:
-        return cast(
-            bool, self.variation(key, context, default_value, disable_exposure=disable_exposure)
-        )
-
-    def string_variation(
-        self,
-        key: str,
-        context: FlagContext,
-        default_value: str,
-        *,
-        disable_exposure: bool = False,
-    ) -> str:
-        return cast(
-            str, self.variation(key, context, default_value, disable_exposure=disable_exposure)
-        )
-
-    def number_variation(
-        self,
-        key: str,
-        context: FlagContext,
-        default_value: float,
-        *,
-        disable_exposure: bool = False,
-    ) -> float:
-        return cast(
-            float, self.variation(key, context, default_value, disable_exposure=disable_exposure)
-        )
-
-    def json_variation(
-        self,
-        key: str,
-        context: FlagContext,
-        default_value: Any,
-        *,
-        disable_exposure: bool = False,
-    ) -> Any:
-        """Any JSON value, arrays and scalars included (F30 #4)."""
-        return self.variation(key, context, default_value, disable_exposure=disable_exposure)
-
     def wait_for_initialization(self, timeout_ms: int | None = None) -> None:
         """Returns immediately. ``timeout_ms`` is ACCEPTED AND IGNORED.
 
@@ -419,18 +336,10 @@ class Intempt:
         del timeout_ms
 
     def postfork(self) -> None:
-        """Call in each worker after a pre-fork server forks it (gunicorn ``post_fork``, uWSGI
-        ``@postfork``), as LaunchDarkly Python 9.11+ asks.
-
-        F15 is one flag stream and cache per process. A forked child inherits the parent's stream
-        state but not its reader thread, so it would trust cached answers no stream can drop any
-        more, and it shares the parent's pooled sockets. This starts both over; the child's stream
-        opens on its next flag read. On POSIX it also runs by itself after ``os.fork()``, so
-        calling it again is harmless. The event buffer starts empty: events queued before the fork
-        are the parent's to send.
+        """:meth:`FlagSurface.postfork`, and the event buffer starts over empty: events queued
+        before the fork are the parent's to send, so a child that kept them would send them twice.
         """
-        self._transport.postfork()
-        self._flags.postfork()
+        super().postfork()
         if self._buffer is not None:
             self._buffer.postfork()
 
@@ -502,12 +411,6 @@ class Intempt:
         self.close()
 
     # -- internals --------------------------------------------------------
-
-    def _assert_open(self) -> None:
-        if self._closed:
-            raise IntemptConfigError(
-                "Intempt client is closed. Calls after close() are not sent; create a new client."
-            )
 
     def _assert_event_name(self, event: Any, method: str) -> str:
         """Validate and return the name.
@@ -641,12 +544,6 @@ class Intempt:
 
 def _present(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
-
-
-def _postfork(ref: weakref.ReferenceType[Intempt]) -> None:
-    client = ref()
-    if client is not None:
-        client.postfork()
 
 
 def _now_ms() -> int:

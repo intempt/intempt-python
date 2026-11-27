@@ -37,6 +37,8 @@ def _intempt_imports(module: str) -> set[str]:
         ("_flags", CORE | {"_flag_stream"}),
         ("_flag_stream", set()),
         ("_choose", CORE),
+        ("_flag_surface", CORE | {"_flags"}),
+        ("_flags_client", CORE | {"_flags", "_flag_surface"}),
     ],
 )
 def test_a_flag_module_imports_only_the_core(module, allowed):
