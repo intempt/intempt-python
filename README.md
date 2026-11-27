@@ -173,8 +173,8 @@ buffered before `opt_out()` are discarded rather than transmitted by a later flu
 Console and configuration operations — journeys, dashboards, segments, brand — belong
 to the CLI and the MCP server, not to a data-plane SDK.
 
-Experiments and personalizations are also absent: they resolve a web experience
-against a page, and a server has no page to modify. Use the browser SDK for those.
+Web experiences that modify a page are absent: a server has no page. API-channel
+experiments and personalizations are read with `choose()`, and flags with `variation()`.
 
 ## License
 

@@ -7,25 +7,20 @@ Licensed under the Apache License, Version 2.0.
 from __future__ import annotations
 
 import datetime as _dt
-import socket
+import os
 import time
 import uuid
+import weakref
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, cast
 
 from ._buffer import Buffer
+from ._choose import Choice, Choose, ChooseContext
 from ._config import ResolvedConfig, merge_config, resolve_config
 from ._delivery import DeliveryFailure, FlushResult, deliver, event_ids
-from ._errors import IntemptApiError, IntemptConfigError
-from ._flags import (
-    IDENTITY_REQUIREMENT,
-    KEY_PATTERN,
-    UNANSWERED,
-    FlagContext,
-    FlagDetail,
-    FlagError,
-)
+from ._errors import IntemptConfigError
+from ._flags import FlagContext, FlagDetail, FlagMap, Flags
 from ._transport import Transport
 from ._util import chunk, compact, ensure_timestamp, non_blank, require_identifier
 
@@ -168,8 +163,12 @@ class Intempt:
         self._closed = False
         #: Injectable so a test can assert the resend wait without taking it.
         self._sleep = time.sleep
-        #: 401/403 on a flag call is logged at error once per instance, then at debug.
-        self._flag_auth_logged = False
+        self._flags = Flags(self._transport, lambda: self._config)
+        self._chooser = Choose(self._transport, lambda: self._config)
+        if hasattr(os, "register_at_fork"):
+            # A weak reference: the hook outlives the client, and must not keep it alive.
+            ref = weakref.ref(self)
+            os.register_at_fork(after_in_child=lambda: _postfork(ref))
 
         self._buffer: Buffer | None = None
         if self._config.batch is not None:
@@ -266,11 +265,8 @@ class Intempt:
         limit: int | None = None,
         product_id: str | None = None,
     ) -> Any:
-        """Product recommendations from a feed.
-
-        Experiments and personalizations are deliberately absent: they resolve a
-        web experience against a page, and a server has no page.
-        """
+        """Product recommendations from a feed. Experiments and personalizations are
+        :meth:`choose`."""
         self._assert_open()
         non_blank(feed_id, "recommend", "feed_id")
         if not isinstance(fields, Sequence) or isinstance(fields, (str, bytes)) or not fields:
@@ -304,16 +300,38 @@ class Intempt:
         )
         return self._transport.post(self._config.project_path(f"/feeds/{feed_id}/data"), body)
 
+    # -- experiments and personalizations ----------------------------------
+
+    def choose(
+        self,
+        context: ChooseContext | FlagContext,
+        *,
+        names: Sequence[str] | None = None,
+        groups: Sequence[str] | None = None,
+        disable_exposure: bool = False,
+    ) -> list[Choice]:
+        """The experiments and personalizations served to this person (D13).
+
+        Reads ``/optimization/choose-api``; flags are read with :meth:`variation`. Pass ``names``
+        or ``groups``: with neither, every API-channel experience the person is eligible for is
+        evaluated and exposed. Returns ``[]`` when the service cannot answer; raises only for a
+        closed client, a context with no usable identity or a malformed name.
+        """
+        self._assert_open()
+        return self._chooser.choose(
+            context, names=names, groups=groups, disable_exposure=disable_exposure
+        )
+
     # -- flags ------------------------------------------------------------
 
     def variation(
         self, key: str, context: FlagContext, default_value: Any, *, disable_exposure: bool = False
     ) -> Any:
-        """The value assigned to this person for ``key``, or ``default_value``.
+        """The value of flag ``key`` for this person, or ``default_value``.
 
-        Ask for a key, never a mode. Whether the key names an experiment, a personalization or a
-        flag is the platform's business. Reading a key records the exposure; pass
-        ``disable_exposure=True`` for a read that does not show the value (pre-render, prefetch).
+        Reads ``/flags/evaluate``, which records the exposure; ``disable_exposure=True`` reads
+        ``/flags/all`` for this one key instead, which records nothing (a pre-render or prefetch).
+        Never raises except on a closed client (S11).
         """
         return self.variation_detail(
             key, context, default_value, disable_exposure=disable_exposure
@@ -322,53 +340,24 @@ class Intempt:
     def variation_detail(
         self, key: str, context: FlagContext, default_value: Any, *, disable_exposure: bool = False
     ) -> FlagDetail:
-        """The value plus why (INT-7454).
+        """The value plus why (INT-7454, F6): the server's reason and answer fields, or
+        ``reason="error"`` with an ``error_code`` when ``default_value`` came back for a known
+        cause, or ``reason="cached"`` when a failed read served the last-known value."""
+        self._assert_open()
+        return self._flags.detail(key, context, default_value, disable_exposure=disable_exposure)
 
-        ``reason`` is ``error`` with :attr:`FlagDetail.error` set when the evaluation failed and
-        the default was returned. Otherwise it is ``off`` whether or not a value was served: the
-        platform sends no reason, and a held-back person's experience is simply absent from the
-        response, so this method does not guess between "off" and "not targeted" (INT-7457).
+    def all_flags(self, context: FlagContext) -> FlagMap:
+        """Every flag returned for this person, in one call to ``/flags/all``.
+
+        The call records nothing; reading a served key from the map records its exposure once
+        (see :class:`FlagMap`), so a page that prefetches twelve flags and shows one exposes one.
         """
         self._assert_open()
-        self._assert_flag_key(key, "variation")
-        self._assert_flag_context(context, "variation")
+        return self._flags.all(context)
 
-        choices, error = self._choose(context, [key], key=key, exposure=not disable_exposure)
-        if error is not None:
-            return FlagDetail(value=default_value, reason="error", error=error)
-        for choice in choices:
-            if choice.get("name") == key:
-                body = choice.get("body")
-                return FlagDetail(
-                    value=default_value if body is None else body,
-                    # Not read off the wire (INT-7457): ExperienceApiChoose carries only
-                    # name/group/body, so a "reason" key could only come from a fixture.
-                    reason=UNANSWERED,
-                )
-        return FlagDetail(value=default_value, reason=UNANSWERED)
-
-    def all_flags(self, context: FlagContext, *, log_exposure: bool = False) -> dict[str, Any]:
-        """Every key assigned to this person, in one call.
-
-        Evaluates without recording exposures (INT-7456): a bulk read is not a display, and
-        counting every key as seen inflated exposures for variants nobody rendered. Read the key
-        you show with :meth:`variation`, or pass ``log_exposure=True`` to record them all.
-
-        A key the service answered without a body is OMITTED rather than mapped to ``None``.
-        ``variation`` treats a null body as "no value was served" and hands back the caller's
-        default; a ``None`` here would make the two public read paths disagree about the identical
-        wire response, and would read as "assigned nothing" when it means "not assigned".
-        """
-        self._assert_open()
-        self._assert_flag_context(context, "all_flags")
-        out: dict[str, Any] = {}
-        choices, _error = self._choose(context, None, key=None, exposure=log_exposure)
-        for choice in choices:
-            name = choice.get("name")
-            body = choice.get("body")
-            if name and body is not None:
-                out[name] = body
-        return out
+    # A typed read is ``variation`` with a typed default: the default's type is the expected type,
+    # so a wrong-typed value comes back as the default and is never coerced (bool("false") is
+    # True). The casts carry that guarantee to mypy; they convert nothing.
 
     def bool_variation(
         self,
@@ -378,10 +367,9 @@ class Intempt:
         *,
         disable_exposure: bool = False,
     ) -> bool:
-        value = self.variation(key, context, default_value, disable_exposure=disable_exposure)
-        # A served value of the wrong type is a misconfiguration, not something to coerce:
-        # bool("false") is True, and a silent coercion is indistinguishable from a real answer.
-        return value if isinstance(value, bool) else default_value
+        return cast(
+            bool, self.variation(key, context, default_value, disable_exposure=disable_exposure)
+        )
 
     def string_variation(
         self,
@@ -391,8 +379,9 @@ class Intempt:
         *,
         disable_exposure: bool = False,
     ) -> str:
-        value = self.variation(key, context, default_value, disable_exposure=disable_exposure)
-        return value if isinstance(value, str) else default_value
+        return cast(
+            str, self.variation(key, context, default_value, disable_exposure=disable_exposure)
+        )
 
     def number_variation(
         self,
@@ -402,141 +391,43 @@ class Intempt:
         *,
         disable_exposure: bool = False,
     ) -> float:
-        value = self.variation(key, context, default_value, disable_exposure=disable_exposure)
-        # bool is a subclass of int in Python, so True would otherwise pass as the number 1.
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return default_value
-        # Explicit: variation() is typed Any, so mypy cannot narrow through the
-        # negated isinstance above and reports a bare `return value` as
-        # no-any-return against the declared float.
-        return float(value)
+        return cast(
+            float, self.variation(key, context, default_value, disable_exposure=disable_exposure)
+        )
 
     def json_variation(
         self,
         key: str,
         context: FlagContext,
-        default_value: Mapping[str, Any],
+        default_value: Any,
         *,
         disable_exposure: bool = False,
-    ) -> Mapping[str, Any]:
-        value = self.variation(key, context, default_value, disable_exposure=disable_exposure)
-        return value if isinstance(value, Mapping) else default_value
+    ) -> Any:
+        """Any JSON value, arrays and scalars included (F30 #4)."""
+        return self.variation(key, context, default_value, disable_exposure=disable_exposure)
 
     def wait_for_initialization(self, timeout_ms: int | None = None) -> None:
         """Returns immediately. ``timeout_ms`` is ACCEPTED AND IGNORED.
 
-        Present so the cross-SDK surface is the same everywhere, and so a caller porting from an
-        SDK that polls a local flag store does not have to remove the call. Evaluation here is
-        remote: each ``variation()`` is a request, so there is no local state to wait for and
-        nothing a timeout could bound. It is named in the signature rather than dropped so the
-        port compiles; it is discarded below rather than left unread so that "inert" is a
-        property of the code and not only of this docstring.
+        Present so the cross-SDK surface is the same everywhere. Evaluation here is remote: a read
+        asks the server unless the flag stream vouches for a recent answer, so there is no local
+        store to wait for and nothing a timeout could bound.
         """
         self._assert_open()
         del timeout_ms
 
-    def _assert_flag_key(self, key: str, method: str) -> None:
-        """A key the service will refuse is a caller mistake, so it raises here.
+    def postfork(self) -> None:
+        """Call in each worker after a pre-fork server forks it (gunicorn ``post_fork``, uWSGI
+        ``@postfork``), as LaunchDarkly Python 9.11+ asks.
 
-        ``non_blank`` is not enough: ``ExperienceApiChooseRequest`` validates every name against
-        ``^[a-zA-Z0-9_-]*$``, so ``pricing.cta`` or ``checkout v2`` is answered with a 400. A 400
-        reaches :meth:`_choose` as a transport failure and is absorbed into the caller's
-        default — permanently, and identically to a key that was never created. Failing at the
-        call site is the difference between a typo found in development and a flag that is dead
-        in production.
+        F15 is one flag stream and cache per process. A forked child inherits the parent's stream
+        state but not its reader thread, so it would trust cached answers no stream can drop any
+        more, and it shares the parent's pooled sockets. This starts both over; the child's stream
+        opens on its next flag read. On POSIX it also runs by itself after ``os.fork()``, so
+        calling it again is harmless. The event buffer's timer thread is not covered.
         """
-        non_blank(key, method, "key")
-        if not KEY_PATTERN.match(key):
-            raise IntemptConfigError(
-                f"{method}: key must match {KEY_PATTERN.pattern} "
-                f"(letters, digits, underscore, hyphen); got {key!r}"
-            )
-
-    def _assert_flag_context(self, context: FlagContext, method: str) -> None:
-        """A context the service cannot answer is a caller mistake, so it raises here.
-
-        ``buildAudienceRequest`` raises on an identity that is neither PROFILE nor USER. That
-        surfaces as a 5xx, which :meth:`_choose` absorbs into the caller's default with
-        one warning line — so a client constructed without a ``source_id`` and read with only a
-        ``profile_id`` would serve defaults forever and look like a working integration. Every
-        other identified call in this SDK validates its identity up front; this is the same rule.
-        """
-        if context is None or not isinstance(context, FlagContext):
-            raise IntemptConfigError(f"{method}: context must be a FlagContext")
-        if not context.has_identity(self._config.source_id):
-            raise IntemptConfigError(f"{method}: {IDENTITY_REQUIREMENT}")
-
-    def _choose(
-        self, context: FlagContext, names: list[str] | None, *, key: str | None, exposure: bool
-    ) -> tuple[list[Mapping[str, Any]], FlagError | None]:
-        """A failure returns no choices and a :class:`FlagError` rather than raising.
-
-        This is the entire reason ``default_value`` is required: a network failure, a 5xx or a
-        timeout must resolve to the value the caller chose. A flag SDK that raises when the
-        service is unreachable takes the application down with it, which is the opposite of what a
-        kill switch is for. A validation mistake still raises, because that is a programming error
-        the caller can fix rather than a runtime condition to absorb.
-        """
-        body = compact(
-            {
-                "identification": compact(
-                    {
-                        "userId": context.user_id,
-                        "profileId": context.profile_id,
-                        "sourceId": str(self._config.source_id) if self._config.source_id else None,
-                    }
-                ),
-                "names": names,
-                # Load-bearing, not decoration. `ExperienceRequest.getDevice()` turns a null
-                # device into the SQL predicate "0", which is false for every row -- omit this
-                # and EVERY evaluation returns zero experiences.
-                "device": "all",
-                # Scopes the exposure and gates a `once` / `once_per_visit` display. Absent, the
-                # service stores and compares a single shared placeholder session.
-                "sessionId": context.session_id,
-                # Absent means record, so a backend without the field behaves as before
-                # (CONTRACT-R2 S4). False evaluates without spending a ONCE gate or publishing.
-                "exposure": None if exposure else False,
-            }
-        )
-        try:
-            response = self._transport.post(
-                self._config.project_path("/optimization/choose-api"), body
-            )
-        # Deliberately broad: any failure must yield the caller's default.
-        except Exception as exc:
-            return [], self._flag_failed(_flag_error(key, exc))
-        choices = response.get("choices", []) if isinstance(response, Mapping) else None
-        if not isinstance(choices, list):
-            return [], self._flag_failed(FlagError(key=key, kind="parse"))
-        return list(choices), None
-
-    def _flag_failed(self, error: FlagError) -> FlagError:
-        logger = self._config.logger
-        if error.kind == "auth" and not self._flag_auth_logged:
-            self._flag_auth_logged = True
-            logger.error(
-                "[intempt] flag evaluation refused with %s: check the API key (prefix %s) and "
-                "source_id %s; serving defaults",
-                error.status,
-                self._config.credentials.prefix,
-                self._config.source_id,
-            )
-        elif error.kind == "auth":
-            logger.debug("[intempt] flag evaluation refused with %s; using defaults", error.status)
-        else:
-            logger.warning(
-                "[intempt] flag evaluation failed (%s), using defaults",
-                error.kind,
-                extra={"status": error.status},
-            )
-        hook = self._config.on_flag_error
-        if hook is not None:
-            try:
-                hook(error)
-            except Exception:
-                logger.error("[intempt] on_flag_error raised", exc_info=True)
-        return error
+        self._transport.postfork()
+        self._flags.postfork()
 
     # -- privacy ----------------------------------------------------------
 
@@ -595,6 +486,7 @@ class Intempt:
             return FlushResult()
         result = self._buffer.close() if self._buffer is not None else FlushResult()
         self._closed = True
+        self._flags.close()
         self._transport.close()
         return result
 
@@ -746,18 +638,10 @@ def _present(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _flag_error(key: str | None, exc: Exception) -> FlagError:
-    status = exc.status if isinstance(exc, IntemptApiError) else None
-    if status in (401, 403):
-        return FlagError(key=key, kind="auth", status=status)
-    if status is not None and status >= 500:
-        return FlagError(key=key, kind="server", status=status)
-    if status is not None:
-        return FlagError(key=key, kind="bad_request", status=status)
-    timed_out = isinstance(exc, IntemptApiError) and exc.timed_out
-    if timed_out or isinstance(exc, socket.timeout):
-        return FlagError(key=key, kind="timeout")
-    return FlagError(key=key, kind="network")
+def _postfork(ref: weakref.ReferenceType[Intempt]) -> None:
+    client = ref()
+    if client is not None:
+        client.postfork()
 
 
 def _now_ms() -> int:

@@ -316,3 +316,15 @@ class TestConfigMessages:
 
         assert message(excinfo).startswith("set_config: unknown option(s): ")
         assert "nonsense" in message(excinfo)
+
+
+class TestFlagTimeoutMessages:
+    @pytest.mark.parametrize("value", [0, -1, "2", True, None])
+    def test_a_bad_flag_timeout_says_positive_seconds(self, value):
+        with pytest.raises(IntemptConfigError, match="^flag_timeout must be a positive number"):
+            Intempt(org="o", project="p", api_key="a.b", flag_timeout=value)
+
+    def test_set_config_refuses_a_bad_flag_timeout_too(self):
+        c = Intempt(org="o", project="p", api_key="a.b")
+        with pytest.raises(IntemptConfigError, match="^flag_timeout must be a positive number"):
+            c.set_config(flag_timeout=0)

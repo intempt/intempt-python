@@ -17,6 +17,9 @@ from ._util import assert_logger
 
 DEFAULT_HOST = "api.intempt.com"
 DEFAULT_TIMEOUT = 10.0
+#: S11/D19: a flag or choose read is on a render path, so it falls back as fast as every SDK does;
+#: tracking keeps DEFAULT_TIMEOUT.
+DEFAULT_FLAG_TIMEOUT = 2.0
 DEFAULT_MAX_REQUEST_EVENTS = 50
 DEFAULT_MAX_CONCURRENT_REQUESTS = 1
 
@@ -59,6 +62,7 @@ class ResolvedConfig:
     scheme: str = "https"
     path: str = ""
     timeout: float = DEFAULT_TIMEOUT
+    flag_timeout: float = DEFAULT_FLAG_TIMEOUT
     keep_alive: bool = True
     debug: bool = False
     source_id: str | None = None
@@ -118,6 +122,12 @@ def _is_positive_long(value: str) -> bool:
 _HOOKS = ("on_delivery_failure", "on_flag_error")
 
 
+def _seconds(value: Any, name: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+        raise IntemptConfigError(f"{name} must be a positive number of seconds")
+    return float(value)
+
+
 def _callable_or_none(value: Any, name: str) -> Any:
     if value is not None and not callable(value):
         raise IntemptConfigError(f"{name} must be callable")
@@ -152,9 +162,8 @@ def resolve_config(**options: Any) -> ResolvedConfig:
     if scheme not in ("http", "https"):
         raise IntemptConfigError(f'unsupported scheme "{scheme}"')
 
-    timeout = options.get("timeout", DEFAULT_TIMEOUT)
-    if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
-        raise IntemptConfigError("timeout must be a positive number of seconds")
+    timeout = _seconds(options.get("timeout", DEFAULT_TIMEOUT), "timeout")
+    flag_timeout = _seconds(options.get("flag_timeout", DEFAULT_FLAG_TIMEOUT), "flag_timeout")
 
     max_request_events = options.get("max_request_events", DEFAULT_MAX_REQUEST_EVENTS)
     if not isinstance(max_request_events, int) or max_request_events < 1:
@@ -187,7 +196,8 @@ def resolve_config(**options: Any) -> ResolvedConfig:
         port=port,
         scheme=scheme,
         path=options.get("path", ""),
-        timeout=float(timeout),
+        timeout=timeout,
+        flag_timeout=flag_timeout,
         keep_alive=bool(options.get("keep_alive", True)),
         debug=bool(options.get("debug", False)),
         source_id=source_id,
@@ -232,11 +242,9 @@ def merge_config(current: ResolvedConfig, patch: Mapping[str, Any]) -> ResolvedC
         if patch["scheme"] not in ("http", "https"):
             raise IntemptConfigError(f'unsupported scheme "{patch["scheme"]}"')
         changes["scheme"] = patch["scheme"]
-    if "timeout" in patch:
-        timeout = patch["timeout"]
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout <= 0:
-            raise IntemptConfigError("timeout must be a positive number of seconds")
-        changes["timeout"] = float(timeout)
+    for name in ("timeout", "flag_timeout"):
+        if name in patch:
+            changes[name] = _seconds(patch[name], name)
     if "logger" in patch:
         assert_logger(patch["logger"])
         changes["logger"] = patch["logger"]

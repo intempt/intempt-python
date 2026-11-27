@@ -11,8 +11,11 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import queue
 import socket
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -53,11 +56,40 @@ class Reply:
     raw: bytes | None = None
 
 
+class Stream:
+    """One scripted ``GET .../flags/stream`` answer: a status, then whatever the test sends."""
+
+    def __init__(self, status: int = 200) -> None:
+        self.status = status
+        self.opened = threading.Event()
+        self.ended = threading.Event()
+        self._chunks: queue.Queue[bytes | None] = queue.Queue()
+
+    def send(self, text: str) -> None:
+        self._chunks.put(text.encode("utf-8"))
+
+    def event(self, name: str, data: str) -> None:
+        self.send(f"event: {name}\ndata: {data}\n\n")
+
+    def end(self) -> None:
+        self._chunks.put(None)
+
+    def next_chunk(self) -> bytes | None:
+        return self._chunks.get()
+
+
 class RecordingServer:
-    """Records requests and answers from a scripted queue."""
+    """Records requests and answers from a scripted queue.
+
+    POSTs land in ``requests``; stream GETs land in ``stream_requests``, so a background
+    reconnect never shifts ``requests[-1]`` under a test.
+    """
 
     def __init__(self) -> None:
         self.requests: list[Captured] = []
+        self.stream_requests: list[Captured] = []
+        self.streams: list[Stream] = []
+        self._live_streams: list[Stream] = []
         self.replies: list[Reply] = []
         self.in_flight = 0
         self.max_in_flight = 0
@@ -120,6 +152,43 @@ class RecordingServer:
                     self.wfile.flush()
                     self._hang_up()
 
+            def do_GET(self) -> None:  # noqa: N802 - required name
+                with outer._lock:
+                    outer.stream_requests.append(
+                        Captured(
+                            method=self.command,
+                            path=self.path,
+                            headers={k.lower(): v for k, v in self.headers.items()},
+                            body=None,
+                            socket_id=self.connection.getpeername()[1],
+                        )
+                    )
+                    script = outer.streams.pop(0) if outer.streams else Stream(status=404)
+                    outer._live_streams.append(script)
+
+                self.close_connection = True
+                self.send_response(script.status)
+                if script.status != 200:
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    script.ended.set()
+                    return
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+                script.opened.set()
+                try:
+                    while True:
+                        chunk = script.next_chunk()
+                        if chunk is None:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                finally:
+                    script.ended.set()
+
             def _hang_up(self) -> None:
                 # Shut down here rather than leaving it to the server loop, so the FIN is on
                 # the wire before the test's next request and the race is not left to timing.
@@ -137,6 +206,7 @@ class RecordingServer:
         self._thread.start()
 
     def stop(self) -> None:
+        self._end_streams()
         self._server.shutdown()
         self._server.server_close()
 
@@ -144,8 +214,24 @@ class RecordingServer:
     def host(self) -> str:
         return f"127.0.0.1:{self._server.server_address[1]}"
 
-    def reset(self) -> None:
+    def _end_streams(self) -> None:
         with self._lock:
+            live, self._live_streams = self._live_streams, []
+            self.streams.clear()
+        for script in live:
+            script.end()
+
+    def stream(self, status: int = 200) -> Stream:
+        """Queue the answer to the next stream GET; unscripted GETs are refused with 404."""
+        script = Stream(status)
+        with self._lock:
+            self.streams.append(script)
+        return script
+
+    def reset(self) -> None:
+        self._end_streams()
+        with self._lock:
+            self.stream_requests.clear()
             self.requests.clear()
             self.replies.clear()
             self.in_flight = 0
@@ -159,6 +245,15 @@ class RecordingServer:
     @property
     def bodies(self) -> list[Any]:
         return [r.body for r in self.requests]
+
+
+def wait_until(predicate: Callable[[], Any], timeout: float = 3.0) -> None:
+    """Polls a condition a background thread will make true; fails the test on timeout."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached in time")
+        time.sleep(0.005)
 
 
 @pytest.fixture(scope="session")
