@@ -69,6 +69,18 @@ class TestTheRequest:
             "sourceId": SOURCE,
         }
 
+    def test_any_object_with_a_user_id_is_a_context(self, client, server):
+        from types import SimpleNamespace
+
+        server.expect(_choices())
+        client(source_id=None).choose(SimpleNamespace(user_id="u-1"), names=["hero"])
+
+        assert server.requests[-1].body == {
+            "identification": {"userId": "u-1"},
+            "names": ["hero"],
+            "device": "all",
+        }
+
     def test_bounded_by_the_flag_timeout(self, client, server, logger):
         server.expect(Reply(delay_s=0.6))
         c = client(timeout=10, flag_timeout=0.1)

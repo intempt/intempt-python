@@ -395,6 +395,24 @@ class TestFailSafe:
         assert len(warned) == 1
         assert '"checkout_v2"' in warned[0]
 
+    def test_only_something_that_is_not_a_flag_context_gets_the_type_hint(self, client, logger):
+        c = client()
+        c.variation("a", {"user_id": "u-1"}, 0)
+        c.variation("b", FlagContext(), 0)
+
+        hinted = [w for w in logger.calls["warning"] if "context must be a FlagContext" in w]
+        assert len(hinted) == 1 and '"a"' in hinted[0]
+
+    def test_the_warned_set_starts_over_when_full(self, client, logger, monkeypatch):
+        from intempt import _flags
+
+        monkeypatch.setattr(_flags, "_WARNED_MAX", 2)
+        c = client()
+        for key in ("a.1", "b.1", "c.1", "a.1"):
+            c.variation(key, CTX, 0)
+
+        assert len([w for w in logger.calls["warning"] if "does not match" in w]) == 4
+
     def test_a_profile_with_a_configured_source_is_answered(self, client, server):
         server.expect(_evaluated(value="served"))
         assert client().variation("checkout_v2", FlagContext(profile_id="p-1"), "x") == "served"
@@ -472,6 +490,14 @@ class TestFlagErrors:
 
         assert c.variation("checkout_v2", CTX, 1) == 1
         assert hook.shapes == [("checkout_v2", "network", None)]
+
+    def test_an_unexposed_read_reports_its_key(self, client, server):
+        hook = _Hook()
+        server.expect(Reply(status=500))
+        c = client(on_flag_error=hook)
+
+        assert c.variation("checkout_v2", CTX, 1, disable_exposure=True) == 1
+        assert hook.shapes == [("checkout_v2", "server", 500)]
 
     def test_all_flags_reports_with_no_key(self, client, server):
         hook = _Hook()
@@ -592,6 +618,22 @@ class TestFlagTimeout:
         writer.join()
         assert hook.shapes == [("checkout_v2", "timeout", None)]
         assert len(server.requests) == 1
+
+    def test_a_slot_wait_that_runs_out_never_reached_the_server(self, client, server):
+        from intempt import IntemptApiError
+
+        transport = client(max_concurrent_requests=1)._transport
+        transport._semaphore.acquire()
+        with pytest.raises(IntemptApiError, match=r"^no request slot free within 0.05s$") as caught:
+            transport.post(EVALUATE, {}, timeout=0.05)
+        transport._semaphore.release()
+
+        assert (caught.value.reached, caught.value.timed_out, caught.value.status) == (
+            False,
+            True,
+            None,
+        )
+        assert server.requests == []
 
     def test_set_config_changes_it(self, client, server):
         c = client()
@@ -731,7 +773,7 @@ class TestAllFlags:
         wait_until(lambda: logger.has("warning", "was not recorded"))
         assert logger.has("warning", "(network); further network failures are not logged")
 
-    def test_nothing_is_exposed_after_close(self, client, server):
+    def test_nothing_is_exposed_after_close(self, client, server, logger):
         server.expect(_all(_flag("a", 1, variationId=11)))
         c = client()
         flags = c.all_flags(CTX)
@@ -740,6 +782,57 @@ class TestAllFlags:
         assert flags["a"] == 1
         time.sleep(0.1)
         assert _paths(server) == [ALL]
+        assert not logger.has("warning", "was not recorded")
+
+    def test_a_full_exposure_queue_drops_and_warns_once(self, client, server, logger):
+        class Full:
+            def submit(self, task):
+                return False
+
+        server.expect(_all(_flag("a", 1, variationId=11), _flag("b", 2, variationId=22)))
+        c = client()
+        c._flags._sender = Full()
+        flags = c.all_flags(CTX)
+        flags["a"]
+        flags["b"]
+
+        lines = [w for w in logger.calls["warning"] if "exposure queue is full" in w]
+        assert lines == ["[intempt] flag exposure queue is full; dropping exposures (first: 'a')"]
+
+    def test_an_accepted_exposure_does_not_warn(self, client, server, logger):
+        server.expect(_all(_flag("a", 1, variationId=11)))
+        client().all_flags(CTX)["a"]
+
+        wait_until(lambda: EXPOSE in _paths(server))
+        assert not logger.has("warning", "queue is full")
+
+    def test_the_sender_refuses_past_its_bound(self):
+        import queue
+
+        from intempt._flags import _Sender
+
+        sender = _Sender()
+        sender._queue = queue.Queue(1)
+        sender._thread = threading.current_thread()
+        assert sender.submit(lambda: None) is True
+        assert sender.submit(lambda: None) is False
+        sender.close()
+
+    def test_background_threads_are_daemons(self, streaming_threads):
+        assert streaming_threads == {"intempt-flag-expose": True, "intempt-flag-stream": True}
+
+
+@pytest.fixture
+def streaming_threads(client, server):
+    script = server.stream()
+    server.expect(_evaluated(), _all(_flag("a", 1, variationId=11)))
+    c = client()
+    c.variation("checkout_v2", CTX, False)
+    c.all_flags(CTX)["a"]
+    assert script.opened.wait(3)
+    wait_until(lambda: EXPOSE in _paths(server))
+    names = ("intempt-flag-expose", "intempt-flag-stream")
+    return {t.name: t.daemon for t in threading.enumerate() if t.name in names}
 
 
 class TestWaitForInitialization:

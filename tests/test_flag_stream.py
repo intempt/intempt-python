@@ -6,12 +6,19 @@ no test sleeps through it; the SSE reader is driven against the loopback server.
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
 
 from intempt import _transport
-from intempt._flag_stream import BACKOFF_MAX_S, BACKOFF_START_S, FlagStream, keys_of
+from intempt._flag_stream import (
+    BACKOFF_MAX_S,
+    BACKOFF_START_S,
+    FlagStream,
+    daemon_timer,
+    keys_of,
+)
 from tests.conftest import ORG, PROJECT, wait_until
 
 STREAM = f"/v1/{ORG}/projects/{PROJECT}/flags/stream"
@@ -65,6 +72,16 @@ class Harness:
 
     def fire(self) -> None:
         self.timers[-1].fn()
+
+
+def _stream_threads() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name == "intempt-flag-stream"]
+
+
+def test_a_reconnect_timer_is_a_daemon():
+    timer = daemon_timer(60, lambda: None)
+    assert timer.daemon is True
+    timer.cancel()
 
 
 class TestFlagStream:
@@ -279,6 +296,7 @@ class TestServerSentEvents:
         assert script.opened.wait(3)
         wait_until(lambda: rec.opened == 1)
 
+        script.send("data: first \n\n")
         script.send(": keepalive\n\n")
         script.send('event: flags_changed\ndata: {"keys":\n')
         script.send('data: ["a"]}\n\n')
@@ -286,9 +304,10 @@ class TestServerSentEvents:
         script.send("data: unnamed\n\n")
         script.send("event: dangling\n\n")
         script.send("id: 7\ndata:  two spaces\n\n")
-        wait_until(lambda: len(rec.messages) == 4)
+        wait_until(lambda: len(rec.messages) == 5)
 
         assert rec.messages == [
+            ("message", "first "),
             ("flags_changed", '{"keys":\n["a"]}'),
             ("tight", "no-space"),
             ("message", "unnamed"),
@@ -296,13 +315,26 @@ class TestServerSentEvents:
         ]
         handle.close()
 
-    def test_a_refused_stream_closes_without_opening(self, transport, server):
+    def test_a_refused_stream_closes_without_opening(self, transport, server, logger):
         server.stream(status=401)
         rec = Recorder()
         self._open(transport, rec)
 
         wait_until(lambda: rec.closed == 1)
         assert rec.opened == 0
+        assert logger.calls["debug"][-1] == "[intempt] flag stream refused with 401"
+
+    def test_it_asks_for_an_uncached_event_stream(self, transport, server):
+        server.stream()
+        handle = self._open(transport, Recorder())
+        wait_until(lambda: server.stream_requests)
+
+        headers = server.stream_requests[0].headers
+        assert (headers["accept"], headers["cache-control"]) == ("text/event-stream", "no-cache")
+        assert [t.daemon for t in threading.enumerate() if t.name == "intempt-flag-stream"] == [
+            True
+        ]
+        handle.close()
 
     def test_the_server_ending_the_stream_closes_it(self, transport, server):
         script = server.stream()
@@ -316,10 +348,15 @@ class TestServerSentEvents:
     def test_close_ends_it_without_a_close_notification(self, transport, server):
         script = server.stream()
         rec = Recorder()
+        before = set(_stream_threads())
         handle = self._open(transport, rec)
         wait_until(lambda: rec.opened == 1)
+        (reader,) = set(_stream_threads()) - before
 
         handle.close()
+        # close() alone must wake a reader blocked in recv: the server has not ended the stream.
+        reader.join(3)
+        assert not reader.is_alive()
         handle.close()
         script.end()
         assert script.ended.wait(3)
@@ -342,7 +379,8 @@ class TestServerSentEvents:
         wait_until(lambda: rec.closed == 1)
         assert rec.opened == 0
 
-    def test_a_handler_that_raises_does_not_kill_the_reader(self, transport, server, logger):
+    def test_a_handler_that_raises_does_not_kill_the_reader(self, client, server, logger):
+        transport = client()._transport
         script = server.stream()
         seen: list[str] = []
 
@@ -356,3 +394,4 @@ class TestServerSentEvents:
         script.send("data: boom\n\ndata: after\n\n")
 
         wait_until(lambda: seen == ["boom", "after"])
+        assert logger.calls["error"] == ["[intempt] flag stream handler raised"]

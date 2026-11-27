@@ -332,6 +332,7 @@ class StreamHandle:
         self._on_close = on_close
         self._lock = threading.Lock()
         self._finished = False
+        self._sock: socket.socket | None = None
 
     def close(self) -> None:
         self._finish(notify=False)
@@ -342,8 +343,9 @@ class StreamHandle:
                 return
             self._finished = True
         # shutdown() before close(): close() alone does not wake a reader blocked in recv on
-        # another thread.
-        sock = self._conn.sock
+        # another thread. The socket kept at connect, not conn.sock: getresponse() drops conn.sock
+        # for a response that ends with the connection, which an event stream always does.
+        sock = self._sock
         if sock is not None:
             with contextlib.suppress(OSError):
                 sock.shutdown(socket.SHUT_RDWR)
@@ -353,6 +355,13 @@ class StreamHandle:
 
     def run(self) -> None:
         try:
+            self._conn.connect()
+            with self._lock:
+                self._sock = self._conn.sock
+                closed = self._finished
+            if closed:
+                _close_quietly(self._conn)
+                return
             self._conn.request("GET", self._path, headers=self._headers)
             response = self._conn.getresponse()
             if response.status != 200:

@@ -33,8 +33,10 @@ class Clock:
         return self.now
 
 
-def _served(value: Any = True, key: str = "checkout_v2", **fields: Any) -> Reply:
-    return Reply(body=json.dumps({"key": key, "value": value, **fields}))
+def _served(
+    value: Any = True, key: str = "checkout_v2", delay_s: float = 0.0, **fields: Any
+) -> Reply:
+    return Reply(body=json.dumps({"key": key, "value": value, **fields}), delay_s=delay_s)
 
 
 def _evaluations(server) -> int:
@@ -249,6 +251,23 @@ class TestStreamDrops:
         assert c.variation("checkout_v2", CTX, "A") == "old"
         assert len(server.requests) == 1
 
+    def test_a_disconnect_during_a_read_keeps_its_answer_from_being_trusted(
+        self, streaming, server
+    ):
+        server.expect(_served("old", delay_s=0.4), _served("new"))
+        c, script = streaming()
+        again = server.stream()
+        reader = threading.Thread(target=c.variation, args=("checkout_v2", CTX, "A"))
+        reader.start()
+        wait_until(lambda: len(server.requests) == 1)
+        script.end()
+        wait_until(lambda: not c._flags._stream.connected)
+        reader.join()
+        assert again.opened.wait(5)
+        wait_until(lambda: c._flags._stream.connected)
+
+        assert c.variation("checkout_v2", CTX, "A") == "new"
+
     def test_a_lost_stream_makes_every_read_ask(self, streaming, server):
         server.expect(_served("B"), _served("C"))
         c, script = streaming()
@@ -383,9 +402,12 @@ class TestFork:
 
         c.postfork()
         assert not c._flags._stream.connected
-        # The parent's entries are kept for the outage fallback but never served as fresh.
-        assert c.variation("checkout_v2", CTX, "A") == "C"
+        c._flags._stream.start()
         assert again.opened.wait(3)
+        wait_until(lambda: c._flags._stream.connected)
+        # The parent's entries are kept for the outage fallback but never served as fresh, even
+        # once this process's own stream is up.
+        assert c.variation("checkout_v2", CTX, "A") == "C"
         assert len(server.stream_requests) == 2
 
     def test_postfork_drops_the_parents_pooled_sockets(self, client, server):
