@@ -103,7 +103,9 @@ class TestImport:
 
 class TestSurface:
     def test_the_public_surface_is_the_node_flags_client(self):
-        public = {n for n in dir(IntemptFlags) if not n.startswith("_")}
+        # mutmut adds its trampolines as class attributes named "xǁClassǁmethod__mutmut_N"; they are
+        # not part of the surface, and without this the mutation run's clean pass fails here.
+        public = {n for n in dir(IntemptFlags) if not n.startswith("_") and "ǁ" not in n}
         assert public == {
             "variation",
             "variation_detail",

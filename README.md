@@ -76,7 +76,9 @@ no event buffer, no exit hook, and no import of the tracking code.
 ```python
 from intempt import FlagContext, IntemptFlags
 
-with IntemptFlags(org="my-org", project="my-project", api_key=os.environ["INTEMPT_API_KEY"]) as flags:
+with IntemptFlags(
+    org="my-org", project="my-project", api_key=os.environ["INTEMPT_API_KEY"]
+) as flags:
     if flags.bool_variation("new_checkout", FlagContext(user_id="user@example.com"), False):
         ...
 ```
