@@ -23,6 +23,8 @@ CTX = FlagContext(user_id="u-1")
 BASE = f"/v1/{ORG}/projects/{PROJECT}"
 EVALUATE = f"{BASE}/flags/evaluate"
 STREAM = f"{BASE}/flags/stream"
+ALL = f"{BASE}/flags/all"
+EXPOSE = f"{BASE}/flags/expose"
 
 
 class Clock:
@@ -67,6 +69,42 @@ class TestFreshCache:
         detail = c.variation_detail("checkout_v2", CTX, "A")
         assert (detail.value, detail.reason) == ("B", "targeted")
         assert _evaluations(server) == 1
+
+    def test_a_cached_exposing_read_still_records_its_exposure(self, streaming, server):
+        server.expect(_served("B", variationId=7), Reply(body="{}"), Reply(body="{}"))
+        c, _ = streaming()
+
+        assert c.variation("checkout_v2", CTX, "A") == "B"
+        assert c.variation("checkout_v2", CTX, "A") == "B"
+        assert c.variation("checkout_v2", CTX, "A") == "B"
+
+        wait_until(lambda: len([r for r in server.requests if r.path == EXPOSE]) == 2)
+        assert _evaluations(server) == 1
+        body = [r for r in server.requests if r.path == EXPOSE][0].body
+        assert (body["key"], body["variationId"]) == ("checkout_v2", 7)
+
+    def test_an_unexposed_answer_never_serves_an_exposing_read(self, streaming, server):
+        server.expect(
+            Reply(body=json.dumps({"flags": [{"key": "checkout_v2", "value": "B"}]})),
+            _served("C", variationId=7),
+        )
+        c, _ = streaming()
+
+        assert c.variation("checkout_v2", CTX, "A", disable_exposure=True) == "B"
+        assert c.variation("checkout_v2", CTX, "A") == "C"
+        assert _evaluations(server) == 1
+
+    def test_an_unexposed_read_is_served_from_memory_without_an_exposure(self, streaming, server):
+        server.expect(
+            Reply(
+                body=json.dumps({"flags": [{"key": "checkout_v2", "value": "B", "variationId": 7}]})
+            )
+        )
+        c, _ = streaming()
+
+        for _ in range(2):
+            assert c.variation("checkout_v2", CTX, "A", disable_exposure=True) == "B"
+        assert [r.path for r in server.requests if r.path != STREAM] == [ALL]
 
     def test_without_a_stream_every_read_asks(self, client, server):
         server.expect(_served("B"), _served("C"))

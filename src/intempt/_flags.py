@@ -249,6 +249,9 @@ class _Entry:
     started: float
     #: False when the stream was down, or dropped the key, while the read was in flight.
     trusted: bool
+    #: False for a /flags/all answer, which recorded no exposure: it may serve an unexposed read
+    #: but never one that is owed an exposure (D13).
+    exposed: bool = True
 
 
 class _Read:
@@ -409,9 +412,17 @@ class Flags:
 
         self._stream.start()
         cache_id = _cache_key(key, context, self._config().source_id)
-        fresh = self._fresh(cache_id)
+        fresh = self._fresh(cache_id, exposing=not disable_exposure)
         if fresh is not None:
-            return _typed(fresh, default)
+            if not disable_exposure:
+                variation_id = fresh.get("variationId")
+                if isinstance(variation_id, int) and not isinstance(variation_id, bool):
+                    self._expose(
+                        {**self._request(context), "sessionId": context.session_id},
+                        key,
+                        variation_id,
+                    )
+            return self._typed_read(key, fresh, default)
 
         read = _Read(key)
         started = self._clock()
@@ -430,7 +441,7 @@ class Flags:
         if error is not None:
             cached = self._recall(cache_id) if error.kind in _FALLBACK_KINDS else None
             if cached is not None:
-                return _typed(cached, default, "cached")
+                return self._typed_read(key, cached, default, "cached")
             if error.status == 404:
                 # A deleted flag must not come back from the cache during a later outage.
                 self._forget(cache_id)
@@ -445,8 +456,22 @@ class Flags:
             # Off, killed or not targeted: forgotten, so an outage cannot serve the old value.
             self._forget(cache_id)
         else:
-            self._remember(cache_id, key, flag, started, trusted and not read.stale)
-        return _typed(flag, default)
+            self._remember(
+                cache_id, key, flag, started, trusted and not read.stale, not disable_exposure
+            )
+        return self._typed_read(key, flag, default)
+
+    def _typed_read(
+        self, key: str, flag: Mapping[str, Any], default: Any, reason: str | None = None
+    ) -> FlagDetail:
+        detail = _typed(flag, default, reason)
+        if detail.error_code == "TYPE_MISMATCH":
+            self._warn_once(
+                f"type:{key}",
+                f'[intempt] flag "{key}" does not hold a {_expected_type(default)} value '
+                "(TYPE_MISMATCH); returning the default",
+            )
+        return detail
 
     def all(self, context: Any) -> FlagMap:
         if not self._answerable(context, None):
@@ -480,25 +505,31 @@ class Flags:
 
     # -- cache --------------------------------------------------------------
 
-    def _fresh(self, cache_id: str) -> Mapping[str, Any] | None:
+    def _fresh(self, cache_id: str, exposing: bool) -> Mapping[str, Any] | None:
         if not self._stream.connected:
             return None
         with self._lock:
             entry = self._cache.get(cache_id)
             connected_at = self._connected_at
-        if entry is None or not entry.trusted:
+        if entry is None or not entry.trusted or (exposing and not entry.exposed):
             return None
         if entry.started < connected_at or self._clock() - entry.at > FRESH_TTL_S:
             return None
         return entry.flag
 
     def _remember(
-        self, cache_id: str, key: str, flag: Mapping[str, Any], started: float, trusted: bool
+        self,
+        cache_id: str,
+        key: str,
+        flag: Mapping[str, Any],
+        started: float,
+        trusted: bool,
+        exposed: bool,
     ) -> None:
         """Re-inserted on every write so dict order is age order and the first key the oldest."""
         with self._lock:
             self._cache.pop(cache_id, None)
-            self._cache[cache_id] = _Entry(key, flag, self._clock(), started, trusted)
+            self._cache[cache_id] = _Entry(key, flag, self._clock(), started, trusted, exposed)
             if len(self._cache) > self._cache_max:
                 del self._cache[next(iter(self._cache))]
 

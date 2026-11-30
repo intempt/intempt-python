@@ -47,7 +47,9 @@ would then return only the default.
   (reconnects 1 s doubling to 60 s); while it is connected an answer younger than 60 s is
   served from memory and a `flags_changed` event drops the named keys at once. A read that
   fails for a reason that may recover serves the last-known value for up to 24 h with
-  reason `cached`. At most 10,000 entries.
+  reason `cached`. At most 10,000 entries. A read served from memory still records its
+  exposure, and a `disable_exposure` answer never serves a read that owes one. A flag read
+  of the wrong type logs one `TYPE_MISMATCH` warning per key.
 - **`postfork()`**: starts the flag stream, cache trust and connection pool over in a
   forked worker (gunicorn `post_fork`, uWSGI `@postfork`), as LaunchDarkly Python 9.11+.
   On POSIX it also runs by itself after `os.fork()`.

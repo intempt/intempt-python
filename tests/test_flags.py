@@ -280,6 +280,23 @@ class TestTypedReads:
         detail = c.variation_detail("checkout_v2", CTX, True)
         assert (detail.value, detail.reason, detail.error_code) == (True, "error", "TYPE_MISMATCH")
 
+    def test_a_type_mismatch_warns_once_per_key(self, client, server, logger):
+        server.expect(_evaluated(value="false"), _evaluated(value="false"), _evaluated(value="x"))
+        c = client()
+        c.bool_variation("checkout_v2", CTX, True)
+        c.bool_variation("checkout_v2", CTX, True)
+        c.bool_variation("other", CTX, True)
+
+        lines = [w for w in logger.calls["warning"] if "TYPE_MISMATCH" in w]
+        assert len(lines) == 2
+        assert '"checkout_v2"' in lines[0] and "boolean" in lines[0]
+
+    def test_a_matching_type_does_not_warn(self, client, server, logger):
+        server.expect(_evaluated(value=True))
+        client().bool_variation("checkout_v2", CTX, False)
+
+        assert not logger.has("warning", "TYPE_MISMATCH")
+
     def test_the_declared_value_type_decides_when_sent(self, client, server):
         server.expect(_evaluated(value=True, valueType="string", reason="targeted"))
         detail = client().variation_detail("checkout_v2", CTX, False)
