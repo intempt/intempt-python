@@ -24,7 +24,6 @@ BASE = f"/v1/{ORG}/projects/{PROJECT}"
 EVALUATE = f"{BASE}/flags/evaluate"
 STREAM = f"{BASE}/flags/stream"
 ALL = f"{BASE}/flags/all"
-EXPOSE = f"{BASE}/flags/expose"
 
 
 class Clock:
@@ -70,18 +69,14 @@ class TestFreshCache:
         assert (detail.value, detail.reason) == ("B", "targeted")
         assert _evaluations(server) == 1
 
-    def test_a_cached_exposing_read_still_records_its_exposure(self, streaming, server):
-        server.expect(_served("B", variationId=7), Reply(body="{}"), Reply(body="{}"))
+    def test_a_cached_exposing_read_sends_nothing(self, streaming, server):
+        server.expect(_served("B", variationId=7))
         c, _ = streaming()
 
-        assert c.variation("checkout_v2", CTX, "A") == "B"
-        assert c.variation("checkout_v2", CTX, "A") == "B"
-        assert c.variation("checkout_v2", CTX, "A") == "B"
+        for _ in range(3):
+            assert c.variation("checkout_v2", CTX, "A") == "B"
 
-        wait_until(lambda: len([r for r in server.requests if r.path == EXPOSE]) == 2)
-        assert _evaluations(server) == 1
-        body = [r for r in server.requests if r.path == EXPOSE][0].body
-        assert (body["key"], body["variationId"]) == ("checkout_v2", 7)
+        assert [r.path for r in server.requests if r.path != STREAM] == [EVALUATE]
 
     def test_an_unexposed_answer_never_serves_an_exposing_read(self, streaming, server):
         server.expect(

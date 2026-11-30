@@ -414,14 +414,6 @@ class Flags:
         cache_id = _cache_key(key, context, self._config().source_id)
         fresh = self._fresh(cache_id, exposing=not disable_exposure)
         if fresh is not None:
-            if not disable_exposure:
-                variation_id = fresh.get("variationId")
-                if isinstance(variation_id, int) and not isinstance(variation_id, bool):
-                    self._expose(
-                        {**self._request(context), "sessionId": context.session_id},
-                        key,
-                        variation_id,
-                    )
             return self._typed_read(key, fresh, default)
 
         read = _Read(key)
