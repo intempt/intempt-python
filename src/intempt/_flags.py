@@ -116,6 +116,11 @@ def _present(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _session(context: FlagContext) -> str | None:
+    value = context.session_id
+    return value.strip() or None if isinstance(value, str) else None
+
+
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -208,9 +213,11 @@ def _matches(expected: str, value: Any, value_type: str | None) -> bool:
     if expected == "json":
         return True
     if expected == "number":
-        return (
-            isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-        )
+        # An int is always finite; math.isfinite(int) converts to float and raises OverflowError
+        # for a JSON integer past ~1e308, which would let a flag read throw (S11).
+        if _is_int(value):
+            return True
+        return isinstance(value, float) and math.isfinite(value)
     if expected == "boolean":
         return isinstance(value, bool)
     return isinstance(value, str)
@@ -252,6 +259,9 @@ class _Entry:
     #: False for a /flags/all answer, which recorded no exposure: it may serve an unexposed read
     #: but never one that is owed an exposure (D13).
     exposed: bool = True
+    #: The session of the exposing read. The key omits it so the 24 h outage fallback stays
+    #: shared, so a hit for another session must be refused or its exposure is never recorded.
+    session_id: str | None = None
 
 
 class _Read:
@@ -412,7 +422,8 @@ class Flags:
 
         self._stream.start()
         cache_id = _cache_key(key, context, self._config().source_id)
-        fresh = self._fresh(cache_id, exposing=not disable_exposure)
+        session = _session(context)
+        fresh = self._fresh(cache_id, not disable_exposure, session)
         if fresh is not None:
             return self._typed_read(key, fresh, default)
 
@@ -449,7 +460,13 @@ class Flags:
             self._forget(cache_id)
         else:
             self._remember(
-                cache_id, key, flag, started, trusted and not read.stale, not disable_exposure
+                cache_id,
+                key,
+                flag,
+                started,
+                trusted and not read.stale,
+                not disable_exposure,
+                session,
             )
         return self._typed_read(key, flag, default)
 
@@ -497,13 +514,17 @@ class Flags:
 
     # -- cache --------------------------------------------------------------
 
-    def _fresh(self, cache_id: str, exposing: bool) -> Mapping[str, Any] | None:
+    def _fresh(
+        self, cache_id: str, exposing: bool, session: str | None
+    ) -> Mapping[str, Any] | None:
         if not self._stream.connected:
             return None
         with self._lock:
             entry = self._cache.get(cache_id)
             connected_at = self._connected_at
-        if entry is None or not entry.trusted or (exposing and not entry.exposed):
+        if entry is None or not entry.trusted:
+            return None
+        if exposing and (not entry.exposed or entry.session_id != session):
             return None
         if entry.started < connected_at or self._clock() - entry.at > FRESH_TTL_S:
             return None
@@ -517,11 +538,14 @@ class Flags:
         started: float,
         trusted: bool,
         exposed: bool,
+        session: str | None,
     ) -> None:
         """Re-inserted on every write so dict order is age order and the first key the oldest."""
         with self._lock:
             self._cache.pop(cache_id, None)
-            self._cache[cache_id] = _Entry(key, flag, self._clock(), started, trusted, exposed)
+            self._cache[cache_id] = _Entry(
+                key, flag, self._clock(), started, trusted, exposed, session
+            )
             if len(self._cache) > self._cache_max:
                 del self._cache[next(iter(self._cache))]
 

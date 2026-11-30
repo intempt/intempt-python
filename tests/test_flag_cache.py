@@ -78,6 +78,50 @@ class TestFreshCache:
 
         assert [r.path for r in server.requests if r.path != STREAM] == [EVALUATE]
 
+    def test_another_session_exposing_read_is_not_served_from_the_first_sessions_entry(
+        self, streaming, server
+    ):
+        server.expect(_served("B", variationId=7), _served("B", variationId=7))
+        c, _ = streaming()
+
+        c.variation("checkout_v2", FlagContext(user_id="u-1", session_id="s-1"), "A")
+        c.variation("checkout_v2", FlagContext(user_id="u-1", session_id="s-2"), "A")
+
+        sent = [r.body["sessionId"] for r in server.requests if r.path == EVALUATE]
+        assert sent == ["s-1", "s-2"]
+
+    @pytest.mark.parametrize(
+        ("first", "second"),
+        [("s-1", " s-1 "), (None, "  "), ("  ", None), (None, None)],
+    )
+    def test_the_same_normalized_session_is_a_hit(self, streaming, server, first, second):
+        server.expect(_served("B", variationId=7))
+        c, _ = streaming()
+
+        c.variation("checkout_v2", FlagContext(user_id="u-1", session_id=first), "A")
+        c.variation("checkout_v2", FlagContext(user_id="u-1", session_id=second), "A")
+
+        assert _evaluations(server) == 1
+
+    def test_a_session_and_no_session_do_not_share_an_exposure(self, streaming, server):
+        server.expect(_served("B", variationId=7), _served("B", variationId=7))
+        c, _ = streaming()
+
+        c.variation("checkout_v2", CTX, "A")
+        c.variation("checkout_v2", FlagContext(user_id="u-1", session_id="s-1"), "A")
+
+        assert _evaluations(server) == 2
+
+    def test_a_disable_exposure_read_uses_an_entry_of_another_session(self, streaming, server):
+        server.expect(_served("B", variationId=7))
+        c, _ = streaming()
+
+        c.variation("checkout_v2", FlagContext(user_id="u-1", session_id="s-1"), "A")
+        other = FlagContext(user_id="u-1", session_id="s-2")
+        assert c.variation("checkout_v2", other, "A", disable_exposure=True) == "B"
+
+        assert _evaluations(server) == 1
+
     def test_an_unexposed_answer_never_serves_an_exposing_read(self, streaming, server):
         server.expect(
             Reply(body=json.dumps({"flags": [{"key": "checkout_v2", "value": "B"}]})),

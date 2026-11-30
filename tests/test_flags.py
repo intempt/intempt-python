@@ -280,6 +280,22 @@ class TestTypedReads:
         detail = c.variation_detail("checkout_v2", CTX, True)
         assert (detail.value, detail.reason, detail.error_code) == (True, "error", "TYPE_MISMATCH")
 
+    def test_an_integer_too_large_for_a_float_is_a_number(self, client, server):
+        server.expect(_evaluated(value=10**400))
+        c = client()
+
+        detail = c.variation_detail("checkout_v2", CTX, 1)
+
+        assert (detail.value, detail.error_code) == (10**400, None)
+
+    def test_an_oversized_integer_read_as_a_string_flag_falls_back(self, client, server):
+        server.expect(_evaluated(value=10**400))
+        c = client()
+
+        detail = c.variation_detail("checkout_v2", CTX, "A")
+
+        assert (detail.value, detail.error_code) == ("A", "TYPE_MISMATCH")
+
     def test_a_type_mismatch_warns_once_per_key(self, client, server, logger):
         server.expect(_evaluated(value="false"), _evaluated(value="false"), _evaluated(value="x"))
         c = client()
