@@ -75,6 +75,9 @@ class Buffer:
         #: Head-of-queue events a send is carrying. The post-send delete removes them by
         #: position, so the cap may evict only behind them.
         self._in_flight = 0
+        #: Bumped by ``discard()``. A batch in flight across it is released when its send returns,
+        #: whatever the outcome: kept, it would be sent by a flush after ``opt_in()`` (as in Node).
+        self._generation = 0
 
         # One lock guards the queue; one guards draining, so two callers can
         # never drain the same slice.
@@ -158,12 +161,15 @@ class Buffer:
                         break
                     batch = self._queue[: self._batch_size]
                     self._in_flight = len(batch)
+                    generation = self._generation
 
                 outcome, failure = self._attempt(batch)
-                kept = outcome == "kept"
                 # One lock span for releasing the head and deleting it: in between, the cap
                 # could evict from the head and the positional delete would drop the wrong events.
                 with self._lock:
+                    if generation != self._generation:
+                        outcome = "discarded"
+                    kept = outcome == "kept"
                     self._in_flight = 0
                     self._holding = kept
                     if not kept:
@@ -243,6 +249,7 @@ class Buffer:
                 self._reported_unreached.discard(id(item))
             if self._in_flight == 0:
                 self._holding = False
+            self._generation += 1
         return len(dropped)
 
     # -- close ------------------------------------------------------------

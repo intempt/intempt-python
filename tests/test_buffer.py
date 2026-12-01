@@ -269,6 +269,35 @@ class TestOptOutGate:
         assert b.size == 0
         b.close()
 
+    def test_an_unreached_batch_in_flight_across_discard_is_not_kept_for_the_next_flush(self):
+        entered = threading.Event()
+        release = threading.Event()
+        sent: list[list[str]] = []
+
+        def send(events):
+            sent.append([e["name"] for e in events])
+            if len(sent) == 1:
+                entered.set()
+                release.wait(3)
+                raise IntemptApiError("refused", reached=False)
+
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=send)
+        b.enqueue(event("before-opt-out"))
+        drain = threading.Thread(target=b.flush)
+        drain.start()
+        try:
+            assert entered.wait(3)
+            b.discard()
+        finally:
+            release.set()
+            drain.join()
+
+        # Kept, it would ride the next flush after an opt_in (Node closes this with #generation).
+        assert b.size == 0
+        b.flush()
+        assert sent == [["before-opt-out"]]
+        b.close()
+
     def test_discard_drops_queued_events_and_releases_a_held_batch(self):
         b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
         b.enqueue(event("a"))
