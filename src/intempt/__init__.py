@@ -15,6 +15,7 @@ from ._config import BatchOptions, ResolvedConfig
 from ._errors import IntemptApiError, IntemptConfigError, IntemptError
 from ._flags import FlagContext, FlagDetail, FlagError, FlagErrorCode, FlagMap, FlagReason
 from ._flags_client import IntemptFlags
+from ._source_token import SourceTokenCredentials
 from ._transport import ApiKeyCredentials, Transport
 
 if TYPE_CHECKING:
@@ -65,6 +66,7 @@ __all__ = [
     "FlushResult",
     "ResolvedConfig",
     "ApiKeyCredentials",
+    "SourceTokenCredentials",
     "Transport",
     "Buffer",
     "Consent",
