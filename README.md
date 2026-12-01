@@ -184,8 +184,9 @@ intempt.opt_out()  # suppresses track, batch and commerce; consent is still sent
 intempt.opt_in()
 ```
 
-The gate is applied when events are sent, not only when they are captured, so events
-buffered before `opt_out()` are discarded rather than transmitted by a later flush.
+`opt_out()` discards the events already buffered, so an `opt_in()` before the next flush
+does not send them. The gate is also applied when events are sent, so a batch already
+being sent at `opt_out()` is dropped too.
 
 ## Not in this SDK
 

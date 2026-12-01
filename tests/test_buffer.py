@@ -216,6 +216,70 @@ class TestOptOutGate:
         names = [e["name"] for r in server.requests for e in r.body["track"]]
         assert names == ["after"]
 
+    def test_opt_out_discards_the_queue_so_opting_in_before_the_flush_sends_none_of_it(
+        self, batched, server, logger
+    ):
+        c = batched()
+        c.track("a", user_id="u1")
+        c.track("b", user_id="u1")
+        c.opt_out()
+
+        assert c.buffered == 0
+        assert logger.has("warning", "discarding 2 buffered event(s)")
+        c.opt_in()
+        c.flush()
+        assert server.requests == []
+
+    def test_the_send_gate_still_drops_a_batch_the_discard_did_not_reach(
+        self, batched, server, logger
+    ):
+        c = batched()
+        c.track("in-flight", user_id="u1")
+        c._opted_in = False
+        c.flush()
+
+        assert server.requests == []
+        assert logger.has("warning", "discarding 1 buffered event(s)")
+
+    def test_discard_keeps_the_batch_being_sent(self):
+        entered = threading.Event()
+        release = threading.Event()
+        sent: list[list[str]] = []
+
+        def send(events):
+            sent.append([e["name"] for e in events])
+            if len(sent) == 1:
+                entered.set()
+                release.wait(3)
+
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=send)
+        b.enqueue(event("head"))
+        drain = threading.Thread(target=b.flush)
+        drain.start()
+        try:
+            assert entered.wait(3)
+            assert b.discard() == 0
+            b.enqueue(event("after"))
+        finally:
+            release.set()
+            drain.join()
+
+        # Dropping the head too would make the post-send positional delete take "after".
+        assert sent == [["head"], ["after"]]
+        assert b.size == 0
+        b.close()
+
+    def test_discard_drops_queued_events_and_releases_a_held_batch(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.enqueue(event("a"))
+        b.enqueue(event("b"))
+        b._holding = True
+        b._reported_unreached.add(id(b._queue[0]))
+
+        assert b.discard() == 2
+        assert (b.size, b._holding, b._reported_unreached) == (0, False, set())
+        b.close()
+
 
 class TestStdlibLoggerExtra:
     """INT-7440. ``RecordingLogger`` accepts any ``extra``; a real ``logging.Logger`` refuses a

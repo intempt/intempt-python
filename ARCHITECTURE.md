@@ -125,9 +125,10 @@ reach the wait check).
 
 ### opt-out gates buffered events too
 
-The gate lives in the send path, not only at the call site. Otherwise events captured
-before `opt_out()` are still transmitted by a later `flush()`, `close()` or exit hook,
-and a consent revocation between capture and flush is not honoured.
+`opt_out()` discards the queue (SDK-API-CONTRACT optOut), so an `opt_in()` before the
+next flush does not send events captured before the objection. It keeps a batch already
+being sent, because the flush deletes that batch by position when the send returns; the
+gate in the send path drops it instead.
 
 ## Quality bar
 

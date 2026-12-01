@@ -228,6 +228,23 @@ class Buffer:
                 )
             )
 
+    def discard(self) -> int:
+        """Drop every queued event without sending or reporting it; return how many were dropped.
+
+        A batch being sent right now stays: ``flush()`` deletes it by position when the send
+        returns, so removing it here would make that delete take events enqueued after this call.
+        The send callback's own opt-out gate drops it instead. Takes only the queue lock, so an
+        opt-out does not wait for a send and its retries.
+        """
+        with self._lock:
+            dropped = self._queue[self._in_flight :]
+            del self._queue[self._in_flight :]
+            for item in dropped:
+                self._reported_unreached.discard(id(item))
+            if self._in_flight == 0:
+                self._holding = False
+        return len(dropped)
+
     # -- close ------------------------------------------------------------
 
     def _out_of_close_budget(self) -> bool:

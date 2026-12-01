@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as _dt
 import time
 import uuid
+import warnings
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -331,7 +332,16 @@ class Intempt(FlagSurface):
         Present so the cross-SDK surface is the same everywhere. Evaluation here is remote: a read
         asks the server unless the flag stream vouches for a recent answer, so there is no local
         store to wait for and nothing a timeout could bound.
+
+        Deprecated: nothing to wait for; removed in the next major (Beso, 2026-12-01), in every
+        SDK. Emits ``DeprecationWarning``.
         """
+        warnings.warn(
+            "wait_for_initialization is deprecated: there is nothing to wait for, and it is "
+            "removed in the next major",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         self._assert_open()
         del timeout_ms
 
@@ -355,8 +365,18 @@ class Intempt(FlagSurface):
 
         ``recommend()`` is unaffected — it sends an identifier the caller already
         holds and returns a decision rather than storing anything.
+
+        Already-buffered events are discarded at once (SDK-API-CONTRACT optOut, Beso 2026-12-01),
+        so an ``opt_in()`` before the next flush does not send them. The send-time gate stays as
+        the backstop for a batch already in flight.
         """
         self._opted_in = False
+        discarded = self._buffer.discard() if self._buffer is not None else 0
+        if discarded > 0:
+            self._config.logger.warning(
+                "[intempt] opted out; discarding %d buffered event(s) rather than sending",
+                discarded,
+            )
 
     def is_opted_in(self) -> bool:
         return self._opted_in and not self._closed
@@ -529,8 +549,8 @@ class Intempt(FlagSurface):
         """Post one request. Also the buffer's send callback.
 
         The opt-out gate is repeated here because the buffer calls this directly.
-        Without it, events captured before opt_out() are still transmitted by a
-        later flush(), close() or the exit hook.
+        opt_out() discards the queue but not a batch already in flight, which this
+        gate drops instead.
         """
         if not self.is_opted_in():
             self._config.logger.warning(

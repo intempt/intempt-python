@@ -872,16 +872,24 @@ class TestWaitForInitialization:
     def test_returns_immediately_and_ignores_the_timeout(self, client, server):
         c = client()
         started = time.monotonic()
-        assert c.wait_for_initialization(60_000) is None
-        assert c.wait_for_initialization() is None
+        with pytest.warns(DeprecationWarning):
+            assert c.wait_for_initialization(60_000) is None
+            assert c.wait_for_initialization() is None
         assert time.monotonic() - started < 1.0
         assert server.requests == []
 
     def test_it_still_refuses_a_closed_client(self, client, server):
         c = client()
         c.close()
-        with pytest.raises(IntemptConfigError, match="client is closed"):
+        with (
+            pytest.warns(DeprecationWarning),
+            pytest.raises(IntemptConfigError, match="client is closed"),
+        ):
             c.wait_for_initialization(1)
+
+    def test_it_is_deprecated(self, client):
+        with pytest.warns(DeprecationWarning, match="wait_for_initialization is deprecated"):
+            client().wait_for_initialization()
 
 
 def test_the_flag_surface_is_public():
