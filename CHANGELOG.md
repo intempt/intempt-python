@@ -9,6 +9,10 @@ would then return only the default.
 
 ### Changed — breaking
 
+- **`opt_out()` discards the buffered events at once** (SDK-API-CONTRACT optOut). Before,
+  they were dropped only at send, so an `opt_in()` before the next flush still sent events
+  captured before the `opt_out()`. A batch already being sent is dropped by the send-time
+  gate.
 - **`variation` and friends read flags only.** `variation`, `variation_detail`,
   `bool_variation`, `string_variation`, `number_variation` and `json_variation` read
   `POST /flags/evaluate` (one key; the server records the exposure), or `/flags/all` for
@@ -35,6 +39,11 @@ would then return only the default.
 - **408 is `timeout` and 429 is `server`** in `FlagError.kind` (they were `bad_request`).
 - **Flag and choose reads time out at `flag_timeout`, 2 s by default** (S11, D19), and
   wait for a request slot no longer than that. Tracking keeps `timeout`.
+
+### Deprecated
+
+- **`wait_for_initialization()`** does nothing (there is nothing to load) and now emits a
+  `DeprecationWarning`; removed in the next major.
 
 ### Added
 
