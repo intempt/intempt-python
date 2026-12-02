@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — breaking (next major)
+## 4.0.0 — 2026-12-02 — breaking
 
 Aligns flags and experiments with intempt-node (SDK-ALIGN). Flags move off
 `/optimization/choose-api` onto the flag routes, because audience-service stops serving
