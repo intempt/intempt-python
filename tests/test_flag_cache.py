@@ -17,7 +17,7 @@ import pytest
 
 from intempt import FlagContext
 from intempt._flags import CACHE_TTL_S, FRESH_TTL_S
-from tests.conftest import ORG, PROJECT, Reply, wait_until
+from tests.conftest import ORG, PROJECT, Reply, run_in_fork, wait_until
 
 CTX = FlagContext(user_id="u-1")
 BASE = f"/v1/{ORG}/projects/{PROJECT}"
@@ -509,14 +509,12 @@ class TestFork:
         c.variation("checkout_v2", CTX, "A")
         server.stream()
 
-        pid = os.fork()
-        if pid == 0:  # pragma: no cover - runs in the child, which coverage does not follow
-            ok = (not c._flags._stream.connected) and c.variation(
-                "checkout_v2", CTX, "A"
-            ) == "child"
-            os._exit(0 if ok else 1)
-        _, status = os.waitpid(pid, 0)
+        code = run_in_fork(
+            lambda: (
+                (not c._flags._stream.connected) and c.variation("checkout_v2", CTX, "A") == "child"
+            )
+        )
 
-        assert os.waitstatus_to_exitcode(status) == 0
+        assert code == 0
         assert c._flags._stream.connected
         assert c.variation("checkout_v2", CTX, "A") == "B"

@@ -21,7 +21,7 @@ import pytest
 
 import intempt
 from intempt import IntemptConfigError, IntemptFlags
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply
+from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply, run_in_fork
 
 CTX = intempt.FlagContext(user_id="u-1")
 TRACKING = ("intempt._buffer", "intempt._client", "intempt._delivery", "intempt._choose")
@@ -287,11 +287,7 @@ class TestFork:
         f = flags()
         assert f.variation("checkout_v2", CTX, "A") == "B"
 
-        pid = os.fork()
-        if pid == 0:  # pragma: no cover - runs in the child, which coverage does not follow
-            ok = f.variation("checkout_v2", CTX, "A") == "child"
-            os._exit(0 if ok else 1)
-        _, status = os.waitpid(pid, 0)
+        code = run_in_fork(lambda: f.variation("checkout_v2", CTX, "A") == "child")
 
-        assert os.waitstatus_to_exitcode(status) == 0
+        assert code == 0
         assert server.requests[0].socket_id != server.requests[1].socket_id

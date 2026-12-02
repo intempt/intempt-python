@@ -17,15 +17,29 @@ Licensed under the Apache License, Version 2.0.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
+import tempfile
 
 
 def run(command: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(command, capture_output=True, text=True)
-    return proc.returncode, proc.stdout + proc.stderr
+    # Not a pipe: a forked test child a mutant left hanging outlives mutmut and keeps the pipe open,
+    # so reading it to EOF waited until the job was cancelled (run 46841654510, 2 h 52 m). Only
+    # mutmut itself is waited on; its process group, strays included, is killed afterwards.
+    with tempfile.TemporaryFile(mode="w+") as out:
+        proc = subprocess.Popen(
+            command, stdout=out, stderr=subprocess.STDOUT, text=True, start_new_session=True
+        )
+        code = proc.wait()
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        out.seek(0)
+        return code, out.read()
 
 
 def parse_results(text: str) -> dict[str, int]:

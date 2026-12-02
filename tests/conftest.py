@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import queue
+import signal
 import socket
 import threading
 import time
@@ -254,6 +256,35 @@ def wait_until(predicate: Callable[[], Any], timeout: float = 3.0) -> None:
         if time.monotonic() > deadline:
             raise AssertionError("condition not reached in time")
         time.sleep(0.005)
+
+
+def run_in_fork(child: Callable[[], bool], timeout: float = 10.0) -> int:
+    """Runs ``child`` in a forked process and returns its exit code: 0 when it returned True.
+
+    Both sides are bounded. A mutant that breaks postfork leaves the child blocked on its parent's
+    socket; an unbounded child outlives the test process mutmut kills on timeout and keeps CI's
+    mutation step open (run 46841654510, 2 h 52 m). The alarm is the child's own limit, the SIGKILL
+    the parent's fallback.
+    """
+    pid = os.fork()
+    if pid == 0:  # pragma: no cover - runs in the child, which coverage does not follow
+        code = 1
+        # An exception must not carry the child on into the rest of the suite.
+        try:
+            signal.alarm(max(1, int(timeout)))
+            code = 0 if child() else 1
+        finally:
+            os._exit(code)
+    deadline = time.monotonic() + timeout + 5
+    while True:
+        done, status = os.waitpid(pid, os.WNOHANG)
+        if done:
+            return os.waitstatus_to_exitcode(status)
+        if time.monotonic() > deadline:
+            os.kill(pid, signal.SIGKILL)
+            _, status = os.waitpid(pid, 0)
+            return os.waitstatus_to_exitcode(status)
+        time.sleep(0.01)
 
 
 @pytest.fixture(scope="session")

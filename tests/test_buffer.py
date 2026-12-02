@@ -17,7 +17,7 @@ import pytest
 from intempt import BatchOptions, IntemptApiError
 from intempt._buffer import Buffer
 from intempt._delivery import FlushResult
-from tests.conftest import Reply, wait_until
+from tests.conftest import Reply, run_in_fork, wait_until
 
 
 def event(name: str) -> dict:
@@ -703,22 +703,17 @@ class TestFork:
         c = batched(batch=BatchOptions(size=10, flush_ms=200, max_queue=100, flush_on_exit=False))
         c.track("parent", user_id="u1")
 
-        pid = os.fork()
-        if pid == 0:  # pragma: no cover - runs in the child, which coverage does not follow
-            code = 1
-            # An exception must not carry the child on into the rest of the suite.
-            try:
-                inherited = c.buffered
-                c.track("child", user_id="u1")
-                deadline = time.monotonic() + 3
-                while c.buffered and time.monotonic() < deadline:
-                    time.sleep(0.01)
-                code = 0 if inherited == 0 and c.buffered == 0 else 1
-            finally:
-                os._exit(code)
-        _, status = os.waitpid(pid, 0)
+        def child() -> bool:  # pragma: no cover - runs in the child, which coverage does not follow
+            inherited = c.buffered
+            c.track("child", user_id="u1")
+            deadline = time.monotonic() + 3
+            while c.buffered and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return inherited == 0 and c.buffered == 0
+
+        code = run_in_fork(child)
         wait_until(lambda: c.buffered == 0)
 
-        assert os.waitstatus_to_exitcode(status) == 0
+        assert code == 0
         names = sorted(e["name"] for r in server.requests for e in r.body["track"])
         assert names == ["child", "parent"]

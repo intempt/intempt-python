@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR supersedes its running checks; superseded mutation runs held self-hosted
+# runners for hours (run 46834486114 on 9adbd45). Pushes to main are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # R36: the platform decides which variant a person gets. An SDK that derives its own
   # bucket can disagree with the server, and the same person is then served differently
@@ -61,6 +67,8 @@ jobs:
     # 3.12 specifically: mutmut needs libcst, and libcst has no prebuilt wheel
     # for 3.14 yet, so it tries to compile Rust and fails.
     runs-on: intempt-ubuntu-github-runner
+    # The last green run took 35 min. Without a limit a hung step runs to GitHub's 6 h default.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5
