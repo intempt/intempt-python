@@ -1,5 +1,87 @@
 # Changelog
 
+## 4.0.0 — 2026-12-02 — breaking
+
+Aligns flags and experiments with intempt-node (SDK-ALIGN). Flags move off
+`/optimization/choose-api` onto the flag routes, because audience-service stops serving
+flags through choose-api (D20): on the released versions `variation` and `all_flags`
+would then return only the default.
+
+### Changed — breaking
+
+- **`opt_out()` discards the buffered events at once** (SDK-API-CONTRACT optOut). Before,
+  they were dropped only at send, so an `opt_in()` before the next flush still sent events
+  captured before the `opt_out()`. A batch already being sent is dropped by the send-time
+  gate.
+- **`variation` and friends read flags only.** `variation`, `variation_detail`,
+  `bool_variation`, `string_variation`, `number_variation` and `json_variation` read
+  `POST /flags/evaluate` (one key; the server records the exposure), or `/flags/all` for
+  that key with `disable_exposure=True`. They no longer resolve an experiment or a
+  personalization by key: read those with the new `choose()`. There is no fallback to
+  choose-api.
+- **`all_flags(context)` reads `POST /flags/all` and returns a `FlagMap`**, not a `dict`.
+  The call records nothing; the first read of each served key from the map
+  (`m[key]`, `m.get(key)`, or anything that reads every value) sends `/flags/expose` once,
+  in the background. Listing keys, `len` and `in` expose nothing. `json.dumps(m)` needs
+  `dict(m)`, which exposes every served key. A key the server returns with nothing served
+  maps to `None` (it used to be left out). The `log_exposure` argument is removed.
+- **No flag read raises for a caller mistake** (S11). A bad key returns the default with
+  `reason="error"`, `error_code="FLAG_NOT_FOUND"`; a context with no usable identity (or
+  not a `FlagContext`) returns it with `TARGETING_KEY_MISSING`; each logs one warning per
+  key. They used to raise `IntemptConfigError`. A closed client still raises.
+- **A wrong-typed value is `TYPE_MISMATCH`** (F30), checked against the server's declared
+  `valueType` when sent. `json_variation` accepts any JSON value, arrays and scalars
+  included. A 404 is `FLAG_NOT_FOUND`; a 500 is `GENERAL`.
+- **`FlagDetail` carries the server's answer** (F6): `reason` is passed through
+  (`targeted`, `not_targeted`, `not_in_rollout`, `off`, `killed`, `not_client_side`), plus
+  `error_code`, `variation_id`, `value_type`, `rule` and `variant`. `FlagReason` is now
+  `str`; `holdout` is gone.
+- **408 is `timeout` and 429 is `server`** in `FlagError.kind` (they were `bad_request`).
+- **Flag and choose reads time out at `flag_timeout`, 2 s by default** (S11, D19), and
+  wait for a request slot no longer than that. Tracking keeps `timeout`.
+
+### Deprecated
+
+- **`wait_for_initialization()`** does nothing (there is nothing to load) and now emits a
+  `DeprecationWarning`; removed in the next major.
+
+### Added
+
+- **`choose(context, names=, groups=, disable_exposure=)`** (D13): experiments and
+  personalizations over `/optimization/choose-api`, returning `list[Choice]` (`name`,
+  `body`, `group`, `experience_id`, `variant_id`, `reason`). A runtime failure returns
+  `[]` after one log line; a context with no identity or a name the service would refuse
+  raises `IntemptConfigError`. `ChooseContext` or `FlagContext` is accepted.
+- **Flag cache and stream** (F15): one `GET /flags/stream` connection per process
+  (reconnects 1 s doubling to 60 s); while it is connected an answer younger than 60 s is
+  served from memory and a `flags_changed` event drops the named keys at once. A read that
+  fails for a reason that may recover serves the last-known value for up to 24 h with
+  reason `cached`. At most 10,000 entries. A `disable_exposure` answer never serves a
+  read that owes an exposure; a read served from memory sends nothing, as in Node. A flag read
+  of the wrong type logs one `TYPE_MISMATCH` warning per key.
+- **`postfork()`**: starts the flag stream, cache trust and connection pool over in a
+  forked worker (gunicorn `post_fork`, uWSGI `@postfork`), as LaunchDarkly Python 9.11+.
+  On POSIX it also runs by itself after `os.fork()`.
+- **`flag_timeout`** option, settable with `set_config`.
+- `FlagContext.session_id` is sent on `/flags/evaluate` and `/flags/expose`.
+- **`IntemptFlags(**config)`**, the flags-only client, after intempt-node's
+  `IntemptFlagsClient`: `variation`, `variation_detail`, the typed variations, `all_flags`,
+  `postfork`, `close()` and `with`. It builds the transport and the flag cache and stream
+  only: no event buffer, no exit hook, and `from intempt import IntemptFlags` imports none
+  of the tracking modules (the package now loads `Intempt` and the other tracking names on
+  first use). Takes `Intempt`'s options and credential; `batch`, `max_request_events`,
+  `max_concurrent_requests` and `on_delivery_failure` raise `IntemptConfigError`, as Node's
+  `IntemptFlagsConfig` leaves out the same four.
+
+### Fixed
+
+- **A batching client survives a fork.** A client made before `os.fork()` (gunicorn or
+  uWSGI preload, `multiprocessing`) gave each child a buffer whose flush timer was dead, so
+  the child auto-flushed nothing, could block on a lock a parent thread held, and its
+  `flush()` re-sent the events the parent had queued. `postfork()`, which also runs by
+  itself after `os.fork()` on POSIX, now starts the child's buffer empty with new locks and
+  a new timer; events queued before the fork are sent by the parent only.
+
 ## 3.1.0 — unreleased
 
 ### Added

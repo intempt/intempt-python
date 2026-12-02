@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
+import threading
 import time
 
 import pytest
 
 from intempt import BatchOptions, IntemptApiError
 from intempt._buffer import Buffer
-from tests.conftest import Reply
+from intempt._delivery import FlushResult
+from tests.conftest import Reply, run_in_fork, wait_until
 
 
 def event(name: str) -> dict:
@@ -213,6 +216,167 @@ class TestOptOutGate:
 
         names = [e["name"] for r in server.requests for e in r.body["track"]]
         assert names == ["after"]
+
+    def test_opt_out_discards_the_queue_so_opting_in_before_the_flush_sends_none_of_it(
+        self, batched, server, logger
+    ):
+        c = batched()
+        c.track("a", user_id="u1")
+        c.track("b", user_id="u1")
+        c.opt_out()
+
+        assert c.buffered == 0
+        assert logger.has("warning", "discarding 2 buffered event(s)")
+        c.opt_in()
+        c.flush()
+        assert server.requests == []
+
+    def test_the_send_gate_still_drops_a_batch_the_discard_did_not_reach(
+        self, batched, server, logger
+    ):
+        c = batched()
+        c.track("in-flight", user_id="u1")
+        c._opted_in = False
+        c.flush()
+
+        assert server.requests == []
+        assert logger.has("warning", "discarding 1 buffered event(s)")
+
+    def test_discard_keeps_the_batch_being_sent(self):
+        entered = threading.Event()
+        release = threading.Event()
+        sent: list[list[str]] = []
+
+        def send(events):
+            sent.append([e["name"] for e in events])
+            if len(sent) == 1:
+                entered.set()
+                release.wait(3)
+
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=send)
+        b.enqueue(event("head"))
+        drain = threading.Thread(target=b.flush)
+        drain.start()
+        try:
+            assert entered.wait(3)
+            assert b.discard() == 0
+            b.enqueue(event("after"))
+        finally:
+            release.set()
+            drain.join()
+
+        # Dropping the head too would make the post-send positional delete take "after".
+        assert sent == [["head"], ["after"]]
+        assert b.size == 0
+        b.close()
+
+    def test_an_unreached_batch_in_flight_across_discard_is_not_kept_for_the_next_flush(self):
+        entered = threading.Event()
+        release = threading.Event()
+        sent: list[list[str]] = []
+
+        def send(events):
+            sent.append([e["name"] for e in events])
+            if len(sent) == 1:
+                entered.set()
+                release.wait(3)
+                raise IntemptApiError("refused", reached=False)
+
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=send)
+        b.enqueue(event("before-opt-out"))
+        drain = threading.Thread(target=b.flush)
+        drain.start()
+        try:
+            assert entered.wait(3)
+            b.discard()
+        finally:
+            release.set()
+            drain.join()
+
+        # Kept, it would ride the next flush after an opt_in (Node closes this with #generation).
+        assert b.size == 0
+        b.flush()
+        assert sent == [["before-opt-out"]]
+        b.close()
+
+    def test_the_resend_after_retry_after_is_skipped_when_discard_ran_during_the_wait(self):
+        """Ro-bot impact:F1. The client's send gate sees only the current consent, so an
+        opt_out() then opt_in() inside the Retry-After sleep would let the resend through."""
+        send = scripted(api(503, retry_after_ms=1000))
+        failures: list = []
+        b = Buffer(
+            options=OPTIONS,
+            max_request_events=500,
+            logger=_NullLogger(),
+            send=send,
+            sleep=lambda _s: b.discard(),
+            report=failures.append,
+        )
+        # An earlier opt-out/opt-in cycle: the check must see a change, not a first discard.
+        b.discard()
+        b.enqueue(event("before-opt-out"))
+
+        assert b.flush() == FlushResult(sent=0, failed=0)
+        assert send.calls == [["before-opt-out"]]
+        assert (b.size, failures) == (0, [])
+        b.close()
+
+    @staticmethod
+    def _send_across_discard(outcome):
+        entered = threading.Event()
+        release = threading.Event()
+        failures: list = []
+
+        def send(_events):
+            entered.set()
+            release.wait(3)
+            if outcome is not None:
+                raise outcome
+
+        b = Buffer(
+            options=OPTIONS,
+            max_request_events=500,
+            logger=_NullLogger(),
+            send=send,
+            report=failures.append,
+        )
+        b.enqueue(event("in-flight"))
+        results: list[FlushResult] = []
+        drain = threading.Thread(target=lambda: results.append(b.flush()))
+        drain.start()
+        try:
+            assert entered.wait(3)
+            b.discard()
+        finally:
+            release.set()
+            drain.join()
+        assert b.size == 0
+        b.close()
+        return results[0], failures
+
+    def test_a_batch_delivered_across_discard_is_still_counted_as_sent(self):
+        """Ro-bot rules:F1: the server holds these events, so FlushResult must say so."""
+        result, failures = self._send_across_discard(None)
+        assert (result, failures) == (FlushResult(sent=1, failed=0), [])
+
+    def test_a_batch_dropped_across_discard_is_still_counted_and_reported(self):
+        """Ro-bot rules:F1: the listener hears each batch's final outcome once."""
+        result, failures = self._send_across_discard(api(400))
+        assert result == FlushResult(sent=0, failed=1)
+        assert [(f.kind, f.status, f.event_ids) for f in failures] == [
+            ("terminal", 400, ("in-flight",))
+        ]
+
+    def test_discard_drops_queued_events_and_releases_a_held_batch(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.enqueue(event("a"))
+        b.enqueue(event("b"))
+        b._holding = True
+        b._reported_unreached.add(id(b._queue[0]))
+
+        assert b.discard() == 2
+        assert (b.size, b._holding, b._reported_unreached) == (0, False, set())
+        b.close()
 
 
 class TestStdlibLoggerExtra:
@@ -451,3 +615,105 @@ class TestDirectModeSendOnce:
             c.track("a", user_id="u1")
 
         assert len(server.requests) == 1
+
+
+class TestFork:
+    """A pre-fork server (gunicorn/uWSGI preload, multiprocessing) hands each worker a copy of the
+    parent's buffer: its queue, its locks and a timer whose thread did not survive the fork."""
+
+    def test_postfork_leaves_the_parents_queue_to_the_parent(self):
+        sent = scripted()
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=sent)
+        b.enqueue(event("parent"))
+
+        b.postfork()
+        assert b.size == 0
+        b.enqueue(event("child"))
+        b.flush()
+        assert sent.calls == [["child"]]
+
+    def test_postfork_rearms_the_timer(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.enqueue(event("parent"))
+        stale = b._timer
+
+        b.postfork()
+        b.enqueue(event("child"))
+        assert b._timer is not None and b._timer is not stale
+        b.close()
+
+    def test_postfork_replaces_locks_a_vanished_thread_held(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with b._lock, b._drain_lock:
+                held.set()
+                release.wait(3)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        held.wait(3)
+        try:
+            b.postfork()
+            assert b._lock.acquire(timeout=1)
+            b._lock.release()
+            assert b._drain_lock.acquire(timeout=1)
+            b._drain_lock.release()
+        finally:
+            release.set()
+            holder.join()
+
+    def test_postfork_clears_the_parents_send_state(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.enqueue(event("parent"))
+        b._reported_unreached.add(1)
+        b._holding = True
+        b._in_flight = 1
+        b._close_deadline = 0.0
+
+        b.postfork()
+        assert (b._reported_unreached, b._holding, b._in_flight, b._close_deadline) == (
+            set(),
+            False,
+            0,
+            None,
+        )
+
+    def test_a_closed_buffer_stays_closed_after_a_fork(self):
+        b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
+        b.close()
+
+        b.postfork()
+        assert b.enqueue(event("child")) is False
+        assert b._timer is None
+
+    def test_client_postfork_starts_the_buffer_over(self, batched, server):
+        c = batched()
+        c.track("parent", user_id="u1")
+
+        c.postfork()
+        assert c.buffered == 0
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+    def test_a_forked_child_flushes_on_its_own_timer_and_sends_each_event_once(
+        self, batched, server
+    ):
+        c = batched(batch=BatchOptions(size=10, flush_ms=200, max_queue=100, flush_on_exit=False))
+        c.track("parent", user_id="u1")
+
+        def child() -> bool:  # pragma: no cover - runs in the child, which coverage does not follow
+            inherited = c.buffered
+            c.track("child", user_id="u1")
+            deadline = time.monotonic() + 3
+            while c.buffered and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return inherited == 0 and c.buffered == 0
+
+        code = run_in_fork(child)
+        wait_until(lambda: c.buffered == 0)
+
+        assert code == 0
+        names = sorted(e["name"] for r in server.requests for e in r.body["track"])
+        assert names == ["child", "parent"]

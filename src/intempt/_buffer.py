@@ -75,6 +75,9 @@ class Buffer:
         #: Head-of-queue events a send is carrying. The post-send delete removes them by
         #: position, so the cap may evict only behind them.
         self._in_flight = 0
+        #: Bumped by ``discard()``. A batch in flight across it is not sent again and is never kept:
+        #: kept, it would be sent by a flush after ``opt_in()`` (as in Node).
+        self._generation = 0
 
         # One lock guards the queue; one guards draining, so two callers can
         # never drain the same slice.
@@ -158,12 +161,17 @@ class Buffer:
                         break
                     batch = self._queue[: self._batch_size]
                     self._in_flight = len(batch)
+                    generation = self._generation
 
-                outcome, failure = self._attempt(batch)
-                kept = outcome == "kept"
+                outcome, failure = self._attempt(batch, generation)
                 # One lock span for releasing the head and deleting it: in between, the cap
                 # could evict from the head and the positional delete would drop the wrong events.
                 with self._lock:
+                    # Only "kept" is overridden: a sent or dropped batch keeps its real outcome so
+                    # FlushResult and the listener still account for it (ARCHITECTURE.md INT-7444).
+                    if outcome == "kept" and generation != self._generation:
+                        outcome = "discarded"
+                    kept = outcome == "kept"
                     self._in_flight = 0
                     self._holding = kept
                     if not kept:
@@ -191,11 +199,22 @@ class Buffer:
                         self._report(failure)
         return FlushResult(sent=sent, failed=failed)
 
-    def _attempt(self, batch: list[dict[str, Any]]) -> tuple[str, DeliveryFailure | None]:
+    def _attempt(
+        self, batch: list[dict[str, Any]], generation: int
+    ) -> tuple[str, DeliveryFailure | None]:
         ids = event_ids(batch)
+
+        def send() -> Any:
+            # Checked per send, not only after deliver() returns: the client's gate sees only the
+            # current consent, so an opt_out() then opt_in() inside the Retry-After sleep would
+            # otherwise let the resend carry a batch the opt-out discarded.
+            if generation != self._generation:
+                return False
+            return self._send(batch)
+
         try:
             return deliver(
-                lambda: self._send(batch),
+                send,
                 count=len(batch),
                 ids=ids,
                 sleep=self._sleep,
@@ -227,6 +246,24 @@ class Buffer:
                     terminal=False,
                 )
             )
+
+    def discard(self) -> int:
+        """Drop every queued event without sending or reporting it; return how many were dropped.
+
+        A batch being sent right now stays: ``flush()`` deletes it by position when the send
+        returns, so removing it here would make that delete take events enqueued after this call.
+        The send callback's own opt-out gate drops it instead. Takes only the queue lock, so an
+        opt-out does not wait for a send and its retries.
+        """
+        with self._lock:
+            dropped = self._queue[self._in_flight :]
+            del self._queue[self._in_flight :]
+            for item in dropped:
+                self._reported_unreached.discard(id(item))
+            if self._in_flight == 0:
+                self._holding = False
+            self._generation += 1
+        return len(dropped)
 
     # -- close ------------------------------------------------------------
 
@@ -272,6 +309,27 @@ class Buffer:
         # shutting down and an exception there is reported without context.
         with contextlib.suppress(Exception):
             self.flush()
+
+    # -- fork -------------------------------------------------------------
+
+    def postfork(self) -> None:
+        """Start a forked child's buffer over, empty.
+
+        The queue is the parent's: the parent still holds and sends those events, so a child that
+        kept them would send each one twice. Flushing them before the fork was rejected because it
+        would put network I/O, bounded only by the request timeout, inside every ``fork()``. The
+        timer object is dropped, not cancelled, since its thread does not exist here, and while it
+        is set no flush is ever scheduled again. The locks are new because a thread that held one
+        at the fork does not exist here to release it. A closed buffer stays closed.
+        """
+        self._lock = threading.Lock()
+        self._drain_lock = threading.RLock()
+        self._timer = None
+        self._queue = []
+        self._reported_unreached = set()
+        self._holding = False
+        self._in_flight = 0
+        self._close_deadline = None
 
     # -- timer ------------------------------------------------------------
 

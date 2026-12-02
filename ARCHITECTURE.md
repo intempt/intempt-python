@@ -37,6 +37,11 @@ Identical across all three, allowing for language idiom (`snake_case` in Python,
 | `consent.grant(options)` / `consent.revoke(options)` | `POST …/consents/data` |
 | `ecommerce.product_viewed / added_to_cart / ordered` | `POST …/track` |
 | `recommend(options)` | `POST …/feeds/{feedId}/data` |
+| `choose(context, names=, groups=)` | `POST …/optimization/choose-api` |
+| `variation` / `variation_detail` / typed `*_variation` | `POST …/flags/evaluate` (`/flags/all` with `disable_exposure`) |
+| `all_flags(context)` | `POST …/flags/all`; first read of a served key `POST …/flags/expose` |
+| flag cache invalidation | `GET …/flags/stream` (one SSE connection per process) |
+| `postfork()` | — |
 | `opt_in()` / `opt_out()` / `is_opted_in()` / `has_opted_out()` | — |
 | `flush()` / `close()` | — |
 | `set_config(patch)` / `config` / `buffered` | — |
@@ -46,8 +51,8 @@ path is `…/track` rather than `…/sources/{id}/track`.
 
 ### Deliberately absent
 
-- **Experiments and personalizations.** They resolve a web experience against a page.
-  A server has no page. These belong to the browser SDK.
+- **Web experiences that modify a page.** A server has no page; these belong to the
+  browser SDK. API-channel experiments and personalizations are `choose()`.
 - **`profile_id` and `master_id`.** `profile_id` is the anonymous id the browser SDK
   mints on the device; a server that invents one creates an orphan profile that never
   stitches to a real visitor. `master_id` is assigned internally after identity
@@ -120,9 +125,10 @@ reach the wait check).
 
 ### opt-out gates buffered events too
 
-The gate lives in the send path, not only at the call site. Otherwise events captured
-before `opt_out()` are still transmitted by a later `flush()`, `close()` or exit hook,
-and a consent revocation between capture and flush is not honoured.
+`opt_out()` discards the queue (SDK-API-CONTRACT optOut), so an `opt_in()` before the
+next flush does not send events captured before the objection. It keeps a batch already
+being sent, because the flush deletes that batch by position when the send returns; the
+gate in the send path drops it instead.
 
 ## Quality bar
 

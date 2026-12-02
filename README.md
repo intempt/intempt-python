@@ -67,6 +67,25 @@ retry_after)`. A bad argument or a closed client still raises `IntemptConfigErro
 `recommend()` still raises `IntemptApiError`. The return values in the table above that say
 `None` are `bool` for these write methods.
 
+### Flags only
+
+A backend that only checks flags can use `IntemptFlags`: `Intempt`'s flag methods (`variation`,
+`variation_detail`, the typed variations, `all_flags`, `postfork`) on their own transport, with
+no event buffer, no exit hook, and no import of the tracking code.
+
+```python
+from intempt import FlagContext, IntemptFlags
+
+with IntemptFlags(
+    org="my-org", project="my-project", api_key=os.environ["INTEMPT_API_KEY"]
+) as flags:
+    if flags.bool_variation("new_checkout", FlagContext(user_id="user@example.com"), False):
+        ...
+```
+
+It takes the same options as `Intempt` except the tracking ones (`batch`,
+`max_request_events`, `max_concurrent_requests`, `on_delivery_failure`), which it refuses. `close()` returns `None`.
+
 ## Identifiers
 
 Every call takes at least one of two, and both are values you already own:
@@ -165,16 +184,17 @@ intempt.opt_out()  # suppresses track, batch and commerce; consent is still sent
 intempt.opt_in()
 ```
 
-The gate is applied when events are sent, not only when they are captured, so events
-buffered before `opt_out()` are discarded rather than transmitted by a later flush.
+`opt_out()` discards the events already buffered, so an `opt_in()` before the next flush
+does not send them. The gate is also applied when events are sent, so a batch already
+being sent at `opt_out()` is dropped too.
 
 ## Not in this SDK
 
 Console and configuration operations — journeys, dashboards, segments, brand — belong
 to the CLI and the MCP server, not to a data-plane SDK.
 
-Experiments and personalizations are also absent: they resolve a web experience
-against a page, and a server has no page to modify. Use the browser SDK for those.
+Web experiences that modify a page are absent: a server has no page. API-channel
+experiments and personalizations are read with `choose()`, and flags with `variation()`.
 
 ## License
 

@@ -20,6 +20,7 @@ import json
 import socket
 import threading
 import time
+from collections.abc import Callable
 from typing import Any, NoReturn
 
 from ._config import ResolvedConfig
@@ -27,6 +28,10 @@ from ._errors import IntemptApiError, IntemptConfigError
 
 LIB_NAME = "intempt-python"
 LIB_HEADER = "X-Intempt-Lib"
+
+#: The flag stream sends a comment heartbeat every 15 s (FlagStreamHandler), so three missed beats
+#: mean a dead peer that never sent a FIN; the same bound as intempt-node's STREAM_IDLE_MS.
+STREAM_IDLE_S = 45.0
 
 
 class ApiKeyCredentials:
@@ -125,20 +130,37 @@ class Transport:
             _close_quietly(conn)
         self._idle.clear()
 
-    def _checkout(self, config: ResolvedConfig) -> http.client.HTTPConnection:
+    def postfork(self) -> None:
+        """Forget the parent's pooled sockets in a forked child, without closing them.
+
+        They are the parent's too: a request on one interleaves with the parent's on the same
+        socket. Not closed, because the parent is still using them. The lock is new because a
+        thread that held it at the fork does not exist in the child to release it.
+        """
+        self._lock = threading.Lock()
+        self._idle = []
+        self._semaphore = threading.BoundedSemaphore(max(1, self._config.max_concurrent_requests))
+
+    def _checkout(self, config: ResolvedConfig, timeout: float) -> http.client.HTTPConnection:
         with self._lock:
             if self._closed:
                 raise IntemptApiError("client is closed")
             if config.keep_alive and self._idle:
-                return self._idle.pop()
-        return self._new_connection(config)
+                conn = self._idle.pop()
+                # A pooled socket keeps the timeout of the request that last used it, and a 2 s
+                # flag read must not leave tracking's next send with 2 s.
+                conn.timeout = timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(timeout)
+                return conn
+        return self._new_connection(config, timeout)
 
     @staticmethod
-    def _new_connection(config: ResolvedConfig) -> http.client.HTTPConnection:
+    def _new_connection(config: ResolvedConfig, timeout: float) -> http.client.HTTPConnection:
         cls = (
             http.client.HTTPSConnection if config.scheme == "https" else http.client.HTTPConnection
         )
-        return cls(config.host, config.port, timeout=config.timeout)
+        return cls(config.host, config.port, timeout=timeout)
 
     def _checkin(self, conn: http.client.HTTPConnection) -> None:
         with self._lock:
@@ -167,8 +189,13 @@ class Transport:
         conn.request("POST", path, body=payload, headers=headers)
         return conn.getresponse()
 
-    def post(self, path: str, body: Any) -> Any:
-        """POST JSON, return the decoded body. Raises IntemptApiError on failure."""
+    def post(self, path: str, body: Any, *, timeout: float | None = None) -> Any:
+        """POST JSON, return the decoded body. Raises IntemptApiError on failure.
+
+        ``timeout`` replaces the configured one for this request and also bounds the wait for a
+        free request slot: with ``max_concurrent_requests=1`` a flag read queued behind a slow
+        write would otherwise wait out the write's whole timeout.
+        """
         payload = json.dumps(body, default=_json_default).encode("utf-8")
         headers = {
             "Content-Type": "application/json",
@@ -181,10 +208,18 @@ class Transport:
         if self._config.debug:
             self._config.logger.debug("[intempt] POST %s", path)
 
-        with self._semaphore:
+        semaphore = self._semaphore
+        if timeout is None:
+            semaphore.acquire()
+        elif not semaphore.acquire(timeout=timeout):
+            raise IntemptApiError(
+                f"no request slot free within {timeout}s", reached=False, timed_out=True
+            )
+        try:
             with self._lock:
                 config = self._config
-            conn = self._checkout(config)
+            effective = config.timeout if timeout is None else timeout
+            conn = self._checkout(config, effective)
             reused = conn.sock is not None
             if not reused:
                 self._connect(conn)
@@ -199,7 +234,7 @@ class Transport:
                     if not reused:
                         raise
                     _close_quietly(conn)
-                    conn = self._new_connection(config)
+                    conn = self._new_connection(config, effective)
                     self._connect(conn)
                     response = self._exchange(conn, path, payload, headers)
                 raw = response.read().decode("utf-8", errors="replace")
@@ -208,7 +243,7 @@ class Transport:
             except socket.timeout as exc:
                 _close_quietly(conn)
                 raise IntemptApiError(
-                    f"request timed out after {config.timeout}s", cause=exc, timed_out=True
+                    f"request timed out after {effective}s", cause=exc, timed_out=True
                 ) from exc
             except (http.client.HTTPException, OSError) as exc:
                 # A pooled connection the server already closed raises here on
@@ -221,6 +256,8 @@ class Transport:
                 self._checkin(conn)
             else:
                 _close_quietly(conn)
+        finally:
+            semaphore.release()
 
         if status < 200 or status >= 300:
             raise IntemptApiError(
@@ -240,10 +277,128 @@ class Transport:
             # failure to report.
             return raw
 
+    def open_stream(
+        self,
+        path: str,
+        on_open: Callable[[], None],
+        on_message: Callable[[str, str], None],
+        on_close: Callable[[], None],
+    ) -> StreamHandle:
+        """GET a server-sent-event stream on its own connection and daemon thread.
+
+        Outside the pool and the request slots: a stream holds its connection for as long as it is
+        open, and with ``max_concurrent_requests=1`` a pooled one would block every other request.
+        ``on_close`` fires once when the stream ends on its own (refused, ended, idle past
+        STREAM_IDLE_S, or a network error); ``StreamHandle.close()`` ends it without firing it.
+        """
+        with self._lock:
+            config = self._config
+        headers = {
+            "Accept": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "Authorization": self._credentials.authorization_header(),
+            LIB_HEADER: f"{LIB_NAME}/{_version()}",
+        }
+        conn = self._new_connection(config, STREAM_IDLE_S)
+        handle = StreamHandle(conn, path, headers, config.logger, on_open, on_message, on_close)
+        threading.Thread(target=handle.run, name="intempt-flag-stream", daemon=True).start()
+        return handle
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._drop_idle()
+
+
+class StreamHandle:
+    """One open stream. The reader runs on its own thread; ``close()`` may come from any other."""
+
+    def __init__(
+        self,
+        conn: http.client.HTTPConnection,
+        path: str,
+        headers: dict[str, str],
+        logger: Any,
+        on_open: Callable[[], None],
+        on_message: Callable[[str, str], None],
+        on_close: Callable[[], None],
+    ) -> None:
+        self._conn = conn
+        self._path = path
+        self._headers = headers
+        self._logger = logger
+        self._on_open = on_open
+        self._on_message = on_message
+        self._on_close = on_close
+        self._lock = threading.Lock()
+        self._finished = False
+        self._sock: socket.socket | None = None
+
+    def close(self) -> None:
+        self._finish(notify=False)
+
+    def _finish(self, *, notify: bool) -> None:
+        with self._lock:
+            if self._finished:
+                return
+            self._finished = True
+        # shutdown() before close(): close() alone does not wake a reader blocked in recv on
+        # another thread. The socket kept at connect, not conn.sock: getresponse() drops conn.sock
+        # for a response that ends with the connection, which an event stream always does.
+        sock = self._sock
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+        _close_quietly(self._conn)
+        if notify:
+            self._on_close()
+
+    def run(self) -> None:
+        try:
+            self._conn.connect()
+            with self._lock:
+                self._sock = self._conn.sock
+                closed = self._finished
+            if closed:
+                _close_quietly(self._conn)
+                return
+            self._conn.request("GET", self._path, headers=self._headers)
+            response = self._conn.getresponse()
+            if response.status != 200:
+                self._logger.debug("[intempt] flag stream refused with %s", response.status)
+                return
+            self._on_open()
+            self._read(response)
+        except Exception:
+            # Every way a stream ends is the same to the caller: closed, reconnect later.
+            pass
+        finally:
+            self._finish(notify=True)
+
+    def _read(self, response: http.client.HTTPResponse) -> None:
+        event = ""
+        data: list[str] = []
+        while not self._finished:
+            raw = response.readline()
+            if not raw:
+                return
+            line = raw.decode("utf-8", errors="replace").rstrip("\n").rstrip("\r")
+            if line == "":
+                if data:
+                    self._dispatch(event or "message", "\n".join(data))
+                event = ""
+                data = []
+            elif line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                value = line[5:]
+                data.append(value[1:] if value.startswith(" ") else value)
+
+    def _dispatch(self, event: str, data: str) -> None:
+        try:
+            self._on_message(event, data)
+        except Exception:
+            self._logger.error("[intempt] flag stream handler raised", exc_info=True)
 
 
 def _close_quietly(conn: http.client.HTTPConnection) -> None:
