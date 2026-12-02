@@ -75,8 +75,8 @@ class Buffer:
         #: Head-of-queue events a send is carrying. The post-send delete removes them by
         #: position, so the cap may evict only behind them.
         self._in_flight = 0
-        #: Bumped by ``discard()``. A batch in flight across it is released when its send returns,
-        #: whatever the outcome: kept, it would be sent by a flush after ``opt_in()`` (as in Node).
+        #: Bumped by ``discard()``. A batch in flight across it is not sent again and is never kept:
+        #: kept, it would be sent by a flush after ``opt_in()`` (as in Node).
         self._generation = 0
 
         # One lock guards the queue; one guards draining, so two callers can
@@ -163,11 +163,13 @@ class Buffer:
                     self._in_flight = len(batch)
                     generation = self._generation
 
-                outcome, failure = self._attempt(batch)
+                outcome, failure = self._attempt(batch, generation)
                 # One lock span for releasing the head and deleting it: in between, the cap
                 # could evict from the head and the positional delete would drop the wrong events.
                 with self._lock:
-                    if generation != self._generation:
+                    # Only "kept" is overridden: a sent or dropped batch keeps its real outcome so
+                    # FlushResult and the listener still account for it (ARCHITECTURE.md INT-7444).
+                    if outcome == "kept" and generation != self._generation:
                         outcome = "discarded"
                     kept = outcome == "kept"
                     self._in_flight = 0
@@ -197,11 +199,22 @@ class Buffer:
                         self._report(failure)
         return FlushResult(sent=sent, failed=failed)
 
-    def _attempt(self, batch: list[dict[str, Any]]) -> tuple[str, DeliveryFailure | None]:
+    def _attempt(
+        self, batch: list[dict[str, Any]], generation: int
+    ) -> tuple[str, DeliveryFailure | None]:
         ids = event_ids(batch)
+
+        def send() -> Any:
+            # Checked per send, not only after deliver() returns: the client's gate sees only the
+            # current consent, so an opt_out() then opt_in() inside the Retry-After sleep would
+            # otherwise let the resend carry a batch the opt-out discarded.
+            if generation != self._generation:
+                return False
+            return self._send(batch)
+
         try:
             return deliver(
-                lambda: self._send(batch),
+                send,
                 count=len(batch),
                 ids=ids,
                 sleep=self._sleep,

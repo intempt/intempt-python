@@ -16,6 +16,7 @@ import pytest
 
 from intempt import BatchOptions, IntemptApiError
 from intempt._buffer import Buffer
+from intempt._delivery import FlushResult
 from tests.conftest import Reply, wait_until
 
 
@@ -297,6 +298,74 @@ class TestOptOutGate:
         b.flush()
         assert sent == [["before-opt-out"]]
         b.close()
+
+    def test_the_resend_after_retry_after_is_skipped_when_discard_ran_during_the_wait(self):
+        """Ro-bot impact:F1. The client's send gate sees only the current consent, so an
+        opt_out() then opt_in() inside the Retry-After sleep would let the resend through."""
+        send = scripted(api(503, retry_after_ms=1000))
+        failures: list = []
+        b = Buffer(
+            options=OPTIONS,
+            max_request_events=500,
+            logger=_NullLogger(),
+            send=send,
+            sleep=lambda _s: b.discard(),
+            report=failures.append,
+        )
+        # An earlier opt-out/opt-in cycle: the check must see a change, not a first discard.
+        b.discard()
+        b.enqueue(event("before-opt-out"))
+
+        assert b.flush() == FlushResult(sent=0, failed=0)
+        assert send.calls == [["before-opt-out"]]
+        assert (b.size, failures) == (0, [])
+        b.close()
+
+    @staticmethod
+    def _send_across_discard(outcome):
+        entered = threading.Event()
+        release = threading.Event()
+        failures: list = []
+
+        def send(_events):
+            entered.set()
+            release.wait(3)
+            if outcome is not None:
+                raise outcome
+
+        b = Buffer(
+            options=OPTIONS,
+            max_request_events=500,
+            logger=_NullLogger(),
+            send=send,
+            report=failures.append,
+        )
+        b.enqueue(event("in-flight"))
+        results: list[FlushResult] = []
+        drain = threading.Thread(target=lambda: results.append(b.flush()))
+        drain.start()
+        try:
+            assert entered.wait(3)
+            b.discard()
+        finally:
+            release.set()
+            drain.join()
+        assert b.size == 0
+        b.close()
+        return results[0], failures
+
+    def test_a_batch_delivered_across_discard_is_still_counted_as_sent(self):
+        """Ro-bot rules:F1: the server holds these events, so FlushResult must say so."""
+        result, failures = self._send_across_discard(None)
+        assert (result, failures) == (FlushResult(sent=1, failed=0), [])
+
+    def test_a_batch_dropped_across_discard_is_still_counted_and_reported(self):
+        """Ro-bot rules:F1: the listener hears each batch's final outcome once."""
+        result, failures = self._send_across_discard(api(400))
+        assert result == FlushResult(sent=0, failed=1)
+        assert [(f.kind, f.status, f.event_ids) for f in failures] == [
+            ("terminal", 400, ("in-flight",))
+        ]
 
     def test_discard_drops_queued_events_and_releases_a_held_batch(self):
         b = Buffer(options=OPTIONS, max_request_events=500, logger=_NullLogger(), send=scripted())
