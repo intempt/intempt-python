@@ -13,6 +13,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ._errors import IntemptConfigError
+from ._source_token import SourceTokenCredentials, parse_token_claims
 from ._util import assert_logger
 
 DEFAULT_HOST = "api.intempt.com"
@@ -24,7 +25,7 @@ DEFAULT_MAX_REQUEST_EVENTS = 50
 DEFAULT_MAX_CONCURRENT_REQUESTS = 1
 
 #: Options fixed at construction because the connection pool is built once.
-_FIXED = ("org", "project", "api_key", "source_id", "batch", "keep_alive")
+_FIXED = ("org", "project", "api_key", "token", "source_id", "batch", "keep_alive")
 
 
 @dataclass(frozen=True)
@@ -136,12 +137,17 @@ def _callable_or_none(value: Any, name: str) -> Any:
 
 def resolve_config(**options: Any) -> ResolvedConfig:
     """Validate and normalise constructor options."""
-    for name in ("org", "project", "api_key"):
-        value = options.get(name)
-        if not isinstance(value, str) or not value.strip():
-            raise IntemptConfigError(f'Intempt: "{name}" is required')
+    token = options.get("token")
+    if token is not None and options.get("api_key") is not None:
+        raise IntemptConfigError('Intempt: pass either "token" or "api_key", not both')
+    claims = parse_token_claims(token) if token is not None else None
+    if claims is None:
+        for name in ("org", "project", "api_key"):
+            value = options.get(name)
+            if not isinstance(value, str) or not value.strip():
+                raise IntemptConfigError(f'Intempt: "{name}" is required')
 
-    source_id = options.get("source_id")
+    source_id = claims["source"] if claims else options.get("source_id")
     if source_id is not None:
         # str(), never int(). A 19-digit snowflake exceeds float precision and a
         # numeric round trip silently addresses a different source.
@@ -189,9 +195,13 @@ def resolve_config(**options: Any) -> ResolvedConfig:
     from ._transport import ApiKeyCredentials
 
     return ResolvedConfig(
-        org=options["org"],
-        project=options["project"],
-        credentials=ApiKeyCredentials(options["api_key"]),
+        org=claims["org"] if claims else options["org"],
+        project=claims["project"] if claims else options["project"],
+        credentials=(
+            SourceTokenCredentials(token)
+            if token is not None
+            else ApiKeyCredentials(options["api_key"])
+        ),
         host=host,
         port=port,
         scheme=scheme,
