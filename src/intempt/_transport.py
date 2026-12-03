@@ -25,6 +25,7 @@ from typing import Any, NoReturn
 
 from ._config import ResolvedConfig
 from ._errors import IntemptApiError, IntemptConfigError
+from ._source_token import SourceTokenCredentials
 
 LIB_NAME = "intempt-python"
 LIB_HEADER = "X-Intempt-Lib"
@@ -103,7 +104,9 @@ def parse_retry_after(value: str | None) -> int | None:
 class Transport:
     """Owns the connection pool. One instance per client."""
 
-    def __init__(self, config: ResolvedConfig, credentials: ApiKeyCredentials) -> None:
+    def __init__(
+        self, config: ResolvedConfig, credentials: ApiKeyCredentials | SourceTokenCredentials
+    ) -> None:
         self._config = config
         self._credentials = credentials
         self._lock = threading.Lock()
