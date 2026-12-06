@@ -26,11 +26,8 @@ import pytest
 
 from intempt import BatchOptions, Intempt
 
-ORG = "acme"
-PROJECT = "web"
-# A real 19-digit snowflake, past 2**53. Used to prove no numeric coercion.
-SOURCE = "1841503112918048768"
-API_KEY = "pfx0123456789abcdef.sec0123456789abcdef"
+# 24 chars of lowercase Crockford base32 (C-7.2b): the only credential the SDK takes.
+TOKEN = "0123456789abcdefghjkmnpq"
 
 
 @dataclass
@@ -352,10 +349,7 @@ def client(server: RecordingServer, logger: RecordingLogger):
 
     def build(**overrides: Any) -> Intempt:
         options: dict[str, Any] = {
-            "org": ORG,
-            "project": PROJECT,
-            "api_key": API_KEY,
-            "source_id": SOURCE,
+            "token": TOKEN,
             "host": server.host,
             "scheme": "http",
             "logger": logger,

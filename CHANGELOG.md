@@ -1,5 +1,49 @@
 # Changelog
 
+## 5.0.0 — 2026-12-06 — breaking
+
+The SDK takes only the per-source short token and calls the short gateway routes
+(contracts.md C-7.2b; plan.md Decisions 6 Dec 7, 17-24, 30). Installed older versions are
+unaffected.
+
+### Removed — breaking
+
+- **`org`, `project`, `api_key` and `source_id`.** `Intempt(token)` / `Intempt(token=...)` is the
+  only init. Passing a removed option raises `IntemptConfigError`, so a stale config fails at
+  construction instead of sending to a route that no longer exists. `ApiKeyCredentials` and the
+  `a.b.c` long-token parsing are gone with them; there is no API key anywhere in the SDK.
+- **The org/project routes** (`/v1/{org}/projects/{project}/...`, `/sources/{id}/track`,
+  `/flags/*`) and the **flag stream** (`GET /flags/stream`, its cache freshness and invalidation).
+  There is no handshake and no SSE: the SDK stays per call.
+- `ResolvedConfig.org`, `.project`, `.source_id` and `project_path()`; `gateway_path(route)`
+  replaces it.
+- `ChooseContext` / `FlagContext` with only a `profile_id`: a read needs a `user_id`, as in
+  intempt-node, because the gateway now supplies the source.
+
+### Changed — breaking
+
+- **Every call sends `Authorization: Source <token>`** (24 chars, lowercase Crockford base32, no
+  dots; anything else is refused at construction):
+  `POST /v1/track`, `POST /v1/choose`, `POST /v1/expose`, `POST /v1/feeds/{feedId}/data` (feed id
+  URL-encoded), `POST /v1/consents/data`. No body carries `sourceId`.
+- **Flags ride on `/v1/choose`.** `variation*` sends one choose with `names: [key]` and
+  `exposure: false` and reads `flags[key]` from the answer; `all_flags` sends no `names`. A key
+  missing from the answer is `FLAG_NOT_FOUND`. `variation(..., disable_exposure=True)` queues no
+  exposure. The 24 h outage fallback cache stays.
+- **`choose()` always sends `exposure: false`.** The exposure is queued when the code reads a
+  choice's `body`, once. `Choice.name` is the answer's `selectorName` (falling back to `name`);
+  `Choice` is no longer a frozen dataclass; every `body` is kept, empty included.
+- **Exposure goes through a batch.** One daemon thread posts at most 100 items per
+  `POST /v1/expose`, on a 1 s timer, fire-and-forget; `flush()` and `close()` send what is queued,
+  nothing is queued after `close()`, `postfork()` drops the parent's queue.
+
+### Not available
+
+- The choose answer's `flags` map and the `experienceId` / `variantId` / `selectorName` fields are
+  UNVERIFIED: audience-service does not build them yet (NSDK-5-N1). `/v1/choose`, `/v1/expose`,
+  `/v1/feeds` and `/v1/consents` are not on the gateway yet; against it only `track` works until
+  they land.
+
 ## 4.0.0 — 2026-12-02 — breaking
 
 Aligns flags and experiments with intempt-node (SDK-ALIGN). Flags move off

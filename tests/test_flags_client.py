@@ -21,14 +21,16 @@ import pytest
 
 import intempt
 from intempt import IntemptConfigError, IntemptFlags
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply, run_in_fork
+from tests.conftest import TOKEN, Reply, run_in_fork
 
 CTX = intempt.FlagContext(user_id="u-1")
 TRACKING = ("intempt._buffer", "intempt._client", "intempt._delivery", "intempt._choose")
 
 
 def _served(value: Any = True) -> Reply:
-    return Reply(body=json.dumps({"key": "checkout_v2", "value": value, "reason": "targeted"}))
+    kind = {bool: "boolean", str: "string", int: "number", float: "number"}.get(type(value), "json")
+    flag = {"value": value, "valueType": kind, "variationId": 3, "variant": "v"}
+    return Reply(body=json.dumps({"choices": [], "flags": {"checkout_v2": flag}}))
 
 
 @pytest.fixture
@@ -38,10 +40,7 @@ def flags(server, logger):
 
     def build(**overrides: Any) -> IntemptFlags:
         options: dict[str, Any] = {
-            "org": ORG,
-            "project": PROJECT,
-            "api_key": API_KEY,
-            "source_id": SOURCE,
+            "token": TOKEN,
             "host": server.host,
             "scheme": "http",
             "logger": logger,
@@ -68,7 +67,7 @@ class TestImport:
             assert not [m for m in tracking if m in sys.modules], sorted(sys.modules)
             from intempt import IntemptFlags, FlagContext
             assert not [m for m in tracking if m in sys.modules], sorted(sys.modules)
-            with IntemptFlags(org="acme", project="web", api_key={API_KEY!r},
+            with IntemptFlags({TOKEN!r},
                               host={server.host!r}, scheme="http") as f:
                 f.variation("checkout_v2", FlagContext(user_id="u-1"), False)
             loaded = [m for m in tracking if m in sys.modules]
@@ -141,8 +140,8 @@ class TestSurface:
     def test_reads_a_flag_from_the_flag_route(self, flags, server):
         server.expect(_served("B"))
         assert flags().variation("checkout_v2", CTX, "A") == "B"
-        assert server.requests[0].path.endswith("/flags/evaluate")
-        assert server.requests[0].headers["authorization"].startswith("Basic ")
+        assert server.requests[0].path == "/v1/choose"
+        assert server.requests[0].headers["authorization"] == f"Source {TOKEN}"
 
     def test_typed_reads_and_detail(self, flags, server):
         server.expect(_served(True), _served("s"), _served(2.5), _served([1]), _served("B"))
@@ -152,15 +151,17 @@ class TestSurface:
         assert f.number_variation("checkout_v2", CTX, 0.0) == 2.5
         assert f.json_variation("checkout_v2", CTX, None) == [1]
         detail = f.variation_detail("checkout_v2", CTX, "A")
-        assert (detail.value, detail.reason) == ("B", "targeted")
+        assert (detail.value, detail.variant) == ("B", "v")
 
-    def test_disable_exposure_reads_the_all_route(self, flags, server):
-        server.expect(Reply(body=json.dumps({"flags": [{"key": "checkout_v2", "value": "B"}]})))
-        assert flags().variation("checkout_v2", CTX, "A", disable_exposure=True) == "B"
-        assert server.requests[0].path.endswith("/flags/all")
+    def test_disable_exposure_sends_no_exposure(self, flags, server):
+        server.expect(_served("B"))
+        f = flags()
+        assert f.variation("checkout_v2", CTX, "A", disable_exposure=True) == "B"
+        f.close()
+        assert [r.path for r in server.requests] == ["/v1/choose"]
 
     def test_all_flags_returns_a_flag_map(self, flags, server):
-        server.expect(Reply(body=json.dumps({"flags": [{"key": "checkout_v2", "value": "B"}]})))
+        server.expect(_served("B"))
         result = flags().all_flags(CTX)
         assert isinstance(result, intempt.FlagMap)
         assert list(result) == ["checkout_v2"]
@@ -168,8 +169,8 @@ class TestSurface:
 
 class TestConfig:
     def test_credentials_are_checked_as_for_intempt(self):
-        with pytest.raises(IntemptConfigError, match="api_key"):
-            IntemptFlags(org=ORG, project=PROJECT)
+        with pytest.raises(IntemptConfigError, match="token"):
+            IntemptFlags()
 
     @pytest.mark.parametrize(
         "option",
@@ -184,13 +185,11 @@ class TestConfig:
             "on_delivery_failure": None,
         }
         with pytest.raises(IntemptConfigError, match=f"does not send events; remove: {option}$"):
-            IntemptFlags(org=ORG, project=PROJECT, api_key=API_KEY, **{option: valid[option]})
+            IntemptFlags(TOKEN, **{option: valid[option]})
 
     def test_the_refusal_names_every_tracking_option_passed(self):
         with pytest.raises(IntemptConfigError) as raised:
-            IntemptFlags(
-                org=ORG, project=PROJECT, api_key=API_KEY, batch=None, max_request_events=5
-            )
+            IntemptFlags(TOKEN, batch=None, max_request_events=5)
         assert str(raised.value) == (
             "IntemptFlags does not send events; remove: batch, max_request_events"
         )
@@ -198,9 +197,7 @@ class TestConfig:
     def test_the_refusal_lists_options_in_node_order(self):
         with pytest.raises(IntemptConfigError) as raised:
             IntemptFlags(
-                org=ORG,
-                project=PROJECT,
-                api_key=API_KEY,
+                TOKEN,
                 on_delivery_failure=None,
                 max_concurrent_requests=3,
             )
@@ -234,10 +231,10 @@ class TestLifecycle:
         assert f.close() is None
         assert f.close() is None
 
-    def test_close_releases_the_flag_state_and_transport(self, flags, monkeypatch):
+    def test_close_sends_the_exposures_then_releases_the_transport(self, flags, monkeypatch):
         f = flags()
         calls: list[str] = []
-        monkeypatch.setattr(f._flags, "close", lambda: calls.append("flags"))
+        monkeypatch.setattr(f._exposures, "close", lambda: calls.append("flags"))
         monkeypatch.setattr(f._transport, "close", lambda: calls.append("transport"))
         f.close()
         f.close()
@@ -256,7 +253,7 @@ class TestFork:
         monkeypatch.setattr(
             os, "register_at_fork", lambda **kw: hooks.append(kw["after_in_child"]), raising=False
         )
-        f = IntemptFlags(org=ORG, project=PROJECT, api_key=API_KEY)
+        f = IntemptFlags(TOKEN)
         calls: list[Any] = []
         # Patched on the class: monkeypatch keeps what it patches alive, and the instance must die.
         monkeypatch.setattr(IntemptFlags, "postfork", lambda self: calls.append(self))
@@ -273,7 +270,7 @@ class TestFork:
         hooks[0]()
         assert calls == []
 
-    def test_postfork_starts_the_flag_state_and_pool_over(self, flags, server):
+    def test_postfork_starts_the_pool_over(self, flags, server):
         server.expect(_served(), _served())
         f = flags()
         f.variation("checkout_v2", CTX, False)

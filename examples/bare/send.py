@@ -4,10 +4,7 @@ No web server, no framework, no batching. If you are evaluating the SDK or
 debugging credentials, start here — every line is a call you would make in real
 code, and the whole file runs in about a second.
 
-    export INTEMPT_ORG=my-org
-    export INTEMPT_PROJECT=my-project
-    export INTEMPT_API_KEY='prefix.secret'
-    export INTEMPT_SOURCE_ID=684508596718616576   # optional
+    export INTEMPT_TOKEN=<the 24-character source token>
     export INTEMPT_FEED_ID=5292                   # optional, enables recommend
     python examples/bare/send.py
 
@@ -29,11 +26,7 @@ from intempt import FlagContext, Intempt, IntemptApiError, IntemptConfigError
 
 
 def main() -> int:
-    missing = [
-        name
-        for name in ("INTEMPT_ORG", "INTEMPT_PROJECT", "INTEMPT_API_KEY")
-        if not os.environ.get(name)
-    ]
+    missing = [name for name in ("INTEMPT_TOKEN",) if not os.environ.get(name)]
     if missing:
         print("missing environment: " + ", ".join(missing), file=sys.stderr)
         return 2
@@ -45,15 +38,12 @@ def main() -> int:
     # test, including whoever wrote it.
     #
     # Construction validates, so it gets the same handling as the calls below.
-    # Leaving it outside the try turned a blank INTEMPT_ORG into a traceback
+    # Leaving it outside the try turned a blank INTEMPT_TOKEN into a traceback
     # instead of the one-line message this prints for every other bad argument.
     failures = []
     try:
         client = Intempt(
-            org=os.environ["INTEMPT_ORG"],
-            project=os.environ["INTEMPT_PROJECT"],
-            api_key=os.environ["INTEMPT_API_KEY"],
-            source_id=os.environ.get("INTEMPT_SOURCE_ID"),
+            token=os.environ["INTEMPT_TOKEN"],
             host=os.environ.get("INTEMPT_HOST") or "api.intempt.com",
             scheme=os.environ.get("INTEMPT_SCHEME") or "https",
             on_delivery_failure=failures.append,
@@ -100,7 +90,7 @@ def main() -> int:
             # Ask for a KEY. Whether it names an experiment, a personalization
             # or a flag is the platform's business, and this call does not
             # change when that does.
-            # One of user_id, or profile_id with a source_id configured on the
+            # One of user_id, or profile_id
             # client -- anything else the service cannot answer, so the SDK
             # refuses it here instead of returning your default forever.
             # Assignment derives from ONE identifier: with a user_id present it

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply
+from tests.conftest import TOKEN, Reply
 
 #: Spawns a subprocess. Excluded from the mutation run; see pyproject.
 pytestmark = pytest.mark.sample
@@ -24,10 +24,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "e2e.py"
 def run_script(server) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ,
-        "INTEMPT_E2E_API_KEY": API_KEY,
-        "INTEMPT_E2E_ORG": ORG,
-        "INTEMPT_E2E_PROJECT": PROJECT,
-        "INTEMPT_E2E_SOURCE_ID": SOURCE,
+        "INTEMPT_E2E_TOKEN": TOKEN,
         "INTEMPT_E2E_HOST": server.host,
         "INTEMPT_E2E_SCHEME": "http",
         # Present but empty, so a developer's .env.local cannot fill them in.

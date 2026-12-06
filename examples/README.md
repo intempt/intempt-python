@@ -10,19 +10,15 @@ drift from the SDK without turning something red.
 
 ## Credentials
 
-Both read the same environment. `INTEMPT_ORG`, `INTEMPT_PROJECT` and
-`INTEMPT_API_KEY` are required; the rest are optional.
+Both read the same environment. `INTEMPT_TOKEN`, the 24-character source token created
+with the source, is required; the rest are optional.
 
 ```bash
-export INTEMPT_ORG=my-org
-export INTEMPT_PROJECT=my-project
-export INTEMPT_API_KEY='prefix.secret'
-export INTEMPT_SOURCE_ID=684508596718616576   # optional, but recommended
+export INTEMPT_TOKEN=<the 24-character source token>
 export INTEMPT_FEED_ID=5292                   # optional, enables recommend
 ```
 
-`INTEMPT_SOURCE_ID` is a 19-digit number. Keep it a string — a numeric round trip
-loses the last digits and addresses a different source with no error.
+The token is a backend-type source's secret: keep it on the server, never in an app or a page.
 
 ## bare/send.py
 
