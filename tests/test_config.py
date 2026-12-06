@@ -6,85 +6,21 @@ carried silently onto the wire, so each boundary is pinned rather than assumed.
 
 from __future__ import annotations
 
-import base64
 import datetime as _dt
 
 import pytest
 
-from intempt import ApiKeyCredentials, BatchOptions, IntemptConfigError
+from intempt import BatchOptions, IntemptConfigError
 from intempt._config import merge_config, resolve_config
 from intempt._transport import parse_retry_after
 from intempt._util import chunk, compact, ensure_timestamp
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE
+from tests.conftest import TOKEN
 
 
 def base(**overrides):
-    options = {"org": ORG, "project": PROJECT, "api_key": API_KEY}
+    options = {"token": TOKEN}
     options.update(overrides)
     return options
-
-
-class TestRequiredOptions:
-    @pytest.mark.parametrize("field", ["org", "project", "api_key"])
-    def test_names_the_missing_field(self, field):
-        options = base()
-        del options[field]
-        with pytest.raises(IntemptConfigError, match=f'"{field}" is required'):
-            resolve_config(**options)
-
-    @pytest.mark.parametrize("value", ["", "   ", None, 42])
-    def test_rejects_a_blank_or_wrong_typed_org(self, value):
-        with pytest.raises(IntemptConfigError, match='"org" is required'):
-            resolve_config(**base(org=value))
-
-
-class TestSourceId:
-    def test_a_19_digit_id_survives_intact(self):
-        """int() would round the last digits and address another source."""
-        config = resolve_config(**base(source_id=SOURCE))
-        assert config.source_id == SOURCE
-        assert isinstance(config.source_id, str)
-
-    def test_a_numeric_id_is_stringified_not_coerced(self):
-        config = resolve_config(**base(source_id=684508596718616576))
-        assert config.source_id == "684508596718616576"
-
-    def test_rejects_a_whitespace_only_id(self):
-        with pytest.raises(IntemptConfigError, match='"source_id" must not be empty'):
-            resolve_config(**base(source_id="   "))
-
-    def test_absent_when_not_provided(self):
-        assert resolve_config(**base()).source_id is None
-
-    # INT-7455: the backend parses source_id as a positive Java long; anything else failed every
-    # call silently instead of failing construction.
-    @pytest.mark.parametrize(
-        "source_id",
-        [
-            "abc",
-            "12a",
-            "0",
-            "01",
-            "-5",
-            " 1",
-            "1\n",
-            "1.5",
-            "\u0661\u0662",
-            "9223372036854775808",
-            "12345678901234567890",
-            -5,
-            True,
-        ],
-    )
-    def test_rejects_anything_but_a_positive_long(self, source_id):
-        with pytest.raises(
-            IntemptConfigError, match='"source_id" must be a positive 64-bit integer'
-        ):
-            resolve_config(**base(source_id=source_id))
-
-    @pytest.mark.parametrize("source_id", ["1", "1841503112918048768", "9223372036854775807"])
-    def test_accepts_a_positive_long_and_keeps_every_digit(self, source_id):
-        assert resolve_config(**base(source_id=source_id)).source_id == source_id
 
 
 class TestHostAndPort:
@@ -134,9 +70,10 @@ class TestOtherOptions:
         with pytest.raises(IntemptConfigError, match="missing: warning, error"):
             resolve_config(**base(logger=Partial()))
 
-    def test_builds_the_project_path(self):
-        config = resolve_config(**base(org="a b", project="c/d"))
-        assert config.project_path("/track") == "/v1/a%20b/projects/c%2Fd/track"
+    def test_builds_the_gateway_path(self):
+        config = resolve_config(**base(path="/gw"))
+        assert config.gateway_path("track") == "/gw/v1/track"
+        assert resolve_config(**base()).gateway_path("feeds/f/data") == "/v1/feeds/f/data"
 
 
 class TestBatchOptions:
@@ -162,7 +99,7 @@ class TestSetConfig:
         config = resolve_config(**base())
         assert merge_config(config, {"timeout": 5.0}).timeout == 5.0
 
-    @pytest.mark.parametrize("field", ["org", "project", "api_key", "source_id", "keep_alive"])
+    @pytest.mark.parametrize("field", ["token", "keep_alive"])
     def test_refuses_a_fixed_option(self, field):
         config = resolve_config(**base())
         with pytest.raises(IntemptConfigError, match=f'"{field}" is fixed at construction'):
@@ -181,32 +118,6 @@ class TestSetConfig:
         config = resolve_config(**base())
         with pytest.raises(IntemptConfigError, match="unknown option"):
             merge_config(config, {"nope": 1})
-
-
-class TestCredentials:
-    def test_encodes_basic_auth(self):
-        header = ApiKeyCredentials(API_KEY).authorization_header()
-        expected = base64.b64encode(b"pfx0123456789abcdef:sec0123456789abcdef").decode()
-        assert header == f"Basic {expected}"
-
-    @pytest.mark.parametrize("key", ["nodot", "", ".secret", "prefix.", 42])
-    def test_rejects_a_malformed_key(self, key):
-        with pytest.raises(IntemptConfigError, match="<prefix>.<secret>"):
-            ApiKeyCredentials(key)
-
-    def test_repr_redacts_the_secret(self):
-        text = repr(ApiKeyCredentials(API_KEY))
-        assert "sec0123456789abcdef" not in text
-        assert "redacted" in text
-
-    def test_str_redacts_the_secret(self):
-        assert "sec0123456789abcdef" not in str(ApiKeyCredentials(API_KEY))
-
-    def test_refuses_to_pickle(self):
-        import pickle
-
-        with pytest.raises(TypeError, match="not serialisable"):
-            pickle.dumps(ApiKeyCredentials(API_KEY))
 
 
 class TestRetryAfter:

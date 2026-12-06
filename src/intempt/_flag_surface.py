@@ -14,6 +14,7 @@ import weakref
 from typing import Any, ClassVar, cast
 
 from ._errors import IntemptConfigError
+from ._exposure import ExposureQueue
 from ._flags import FlagContext, FlagDetail, FlagMap, Flags
 from ._transport import Transport
 
@@ -22,6 +23,7 @@ class FlagSurface:
     _closed_message: ClassVar[str]
     _transport: Transport
     _flags: Flags
+    _exposures: ExposureQueue
     _closed: bool
 
     def variation(
@@ -29,9 +31,9 @@ class FlagSurface:
     ) -> Any:
         """The value of flag ``key`` for this person, or ``default_value``.
 
-        Reads ``/flags/evaluate``, which records the exposure; ``disable_exposure=True`` reads
-        ``/flags/all`` for this one key instead, which records nothing (a pre-render or prefetch).
-        Never raises except on a closed client (S11).
+        One ``/v1/choose`` for this key; the exposure is queued when the value is returned, and
+        ``disable_exposure=True`` queues none (a pre-render or prefetch). Never raises except on a
+        closed client (S11).
         """
         return self.variation_detail(
             key, context, default_value, disable_exposure=disable_exposure
@@ -47,7 +49,7 @@ class FlagSurface:
         return self._flags.detail(key, context, default_value, disable_exposure=disable_exposure)
 
     def all_flags(self, context: FlagContext) -> FlagMap:
-        """Every flag returned for this person, in one call to ``/flags/all``.
+        """Every flag returned for this person, in one ``/v1/choose`` call with no ``names``.
 
         The call records nothing; reading a served key from the map records its exposure once
         (see :class:`FlagMap`), so a page that prefetches twelve flags and shows one exposes one.
@@ -110,13 +112,12 @@ class FlagSurface:
         """Call in each worker after a pre-fork server forks it (gunicorn ``post_fork``, uWSGI
         ``@postfork``), as LaunchDarkly Python 9.11+ asks.
 
-        F15 is one flag stream and cache per process. A forked child inherits the parent's stream
-        state but not its reader thread, so it would trust cached answers no stream can drop any
-        more, and it shares the parent's pooled sockets. This starts both over; the child's stream
-        opens on its next flag read. On POSIX it also runs by itself after ``os.fork()``, so
-        calling it again is harmless.
+        A forked child shares the parent's pooled sockets and its queued exposures, which the
+        parent sends. This starts both over. On POSIX it also runs by itself after ``os.fork()``,
+        so calling it again is harmless.
         """
         self._transport.postfork()
+        self._exposures.postfork()
         self._flags.postfork()
 
     def _register_postfork(self) -> None:

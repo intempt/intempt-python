@@ -24,7 +24,7 @@ import pytest
 
 from intempt import BatchOptions, Intempt, IntemptConfigError
 from intempt._util import chunk, ensure_timestamp, non_blank, require_identifier
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE
+from tests.conftest import TOKEN
 
 BLANKS = [None, "", "   ", 0, [], {}]
 
@@ -37,10 +37,7 @@ def message(excinfo: pytest.ExceptionInfo[IntemptConfigError]) -> str:
 def client(server):
     server.reset()
     instance = Intempt(
-        org=ORG,
-        project=PROJECT,
-        api_key=API_KEY,
-        source_id=SOURCE,
+        token=TOKEN,
         host=server.host,
         scheme="http",
     )
@@ -243,9 +240,7 @@ class TestRecommendMessages:
 class TestConfigMessages:
     def base(self, **overrides):
         options = {
-            "org": ORG,
-            "project": PROJECT,
-            "api_key": API_KEY,
+            "token": TOKEN,
         }
         options.update(overrides)
         return options
@@ -322,9 +317,9 @@ class TestFlagTimeoutMessages:
     @pytest.mark.parametrize("value", [0, -1, "2", True, None])
     def test_a_bad_flag_timeout_says_positive_seconds(self, value):
         with pytest.raises(IntemptConfigError, match="^flag_timeout must be a positive number"):
-            Intempt(org="o", project="p", api_key="a.b", flag_timeout=value)
+            Intempt(token=TOKEN, flag_timeout=value)
 
     def test_set_config_refuses_a_bad_flag_timeout_too(self):
-        c = Intempt(org="o", project="p", api_key="a.b")
+        c = Intempt(token=TOKEN)
         with pytest.raises(IntemptConfigError, match="^flag_timeout must be a positive number"):
             c.set_config(flag_timeout=0)

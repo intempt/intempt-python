@@ -10,10 +10,11 @@ import pytest
 
 from intempt import IntemptApiError, IntemptConfigError
 from intempt._config import resolve_config
-from intempt._transport import ApiKeyCredentials, Transport
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply
+from intempt._source_token import SourceTokenCredentials
+from intempt._transport import Transport
+from tests.conftest import TOKEN, Reply
 
-TRACK_PATH = f"/v1/{ORG}/projects/{PROJECT}/sources/{SOURCE}/track"
+TRACK_PATH = "/v1/track"
 
 
 class TestFraming:
@@ -22,14 +23,9 @@ class TestFraming:
         assert "apiKey" not in server.requests[0].path
         assert "?" not in server.requests[0].path
 
-    def test_the_credential_decodes_the_way_a_server_would(self, client, server):
-        import base64
-
+    def test_the_credential_is_the_source_scheme(self, client, server):
         client().track("purchase", user_id="u1")
-        scheme, _, value = server.requests[0].headers["authorization"].partition(" ")
-        assert scheme == "Basic"
-        prefix, _, secret = base64.b64decode(value).decode().partition(":")
-        assert f"{prefix}.{secret}" == API_KEY
+        assert server.requests[0].headers["authorization"] == f"Source {TOKEN}"
 
     def test_sends_a_library_header(self, client, server):
         client().track("purchase", user_id="u1")
@@ -300,30 +296,24 @@ class TestConcurrency:
 
 class TestTransportUnit:
     def test_set_config_without_a_host_change_keeps_the_connection(self, server):
-        config = resolve_config(
-            org=ORG, project=PROJECT, api_key=API_KEY, host=server.host, scheme="http"
-        )
-        transport = Transport(config, ApiKeyCredentials(API_KEY))
-        transport.post(config.project_path("/track"), {"track": []})
+        config = resolve_config(token=TOKEN, host=server.host, scheme="http")
+        transport = Transport(config, SourceTokenCredentials(TOKEN))
+        transport.post(config.gateway_path("track"), {"track": []})
         first = transport._idle[0]
         transport.set_config(config)
         assert transport._idle[0] is first
         transport.close()
 
     def test_close_is_idempotent(self, server):
-        config = resolve_config(
-            org=ORG, project=PROJECT, api_key=API_KEY, host=server.host, scheme="http"
-        )
-        transport = Transport(config, ApiKeyCredentials(API_KEY))
+        config = resolve_config(token=TOKEN, host=server.host, scheme="http")
+        transport = Transport(config, SourceTokenCredentials(TOKEN))
         transport.close()
         transport.close()
 
 
 def _transport(server, **overrides):
-    config = resolve_config(
-        org=ORG, project=PROJECT, api_key=API_KEY, host=server.host, scheme="http", **overrides
-    )
-    return config, Transport(config, ApiKeyCredentials(API_KEY))
+    config = resolve_config(token=TOKEN, host=server.host, scheme="http", **overrides)
+    return config, Transport(config, SourceTokenCredentials(TOKEN))
 
 
 class _DeadSocket:
@@ -359,7 +349,7 @@ class TestTransportErrorShapes:
         config, transport = _transport(server)
 
         with pytest.raises(IntemptApiError) as caught:
-            transport.post(config.project_path("/track"), {})
+            transport.post(config.gateway_path("track"), {})
         assert caught.value.reached is False
         assert caught.value.timed_out is False
         assert caught.value.cause is refused
@@ -372,7 +362,7 @@ class TestTransportErrorShapes:
         config, transport = _transport(server)
 
         with pytest.raises(IntemptApiError) as caught:
-            transport.post(config.project_path("/track"), {})
+            transport.post(config.gateway_path("track"), {})
         assert (caught.value.reached, caught.value.timed_out) == (False, True)
 
     def test_a_connect_error_without_a_message_is_named_by_its_type(self, server, monkeypatch):
@@ -380,14 +370,14 @@ class TestTransportErrorShapes:
         config, transport = _transport(server)
 
         with pytest.raises(IntemptApiError, match="^OSError$"):
-            transport.post(config.project_path("/track"), {})
+            transport.post(config.gateway_path("track"), {})
 
     def test_a_write_error_without_a_message_is_named_by_its_type(self, server, monkeypatch):
         monkeypatch.setattr(socket, "create_connection", lambda *_a, **_k: _DeadSocket())
         config, transport = _transport(server)
 
         with pytest.raises(IntemptApiError) as caught:
-            transport.post(config.project_path("/track"), {})
+            transport.post(config.gateway_path("track"), {})
         assert str(caught.value) == "OSError"
         assert type(caught.value.cause) is OSError
         assert caught.value.reached is True
@@ -398,7 +388,7 @@ class TestTransportErrorShapes:
         config, transport = _transport(server)
 
         with pytest.raises(IntemptApiError) as caught:
-            transport.post(config.project_path("/track"), {})
+            transport.post(config.gateway_path("track"), {})
         cause = caught.value.cause
         assert isinstance(cause, ConnectionError)
         assert caught.value.__cause__ is cause
@@ -411,7 +401,7 @@ class TestTransportErrorShapes:
         config, transport = _transport(server, timeout=0.05)
 
         with pytest.raises(IntemptApiError, match="timed out after 0.05s") as caught:
-            transport.post(config.project_path("/track"), {})
+            transport.post(config.gateway_path("track"), {})
         assert isinstance(caught.value.cause, socket.timeout)
         assert caught.value.__cause__ is caught.value.cause
 
@@ -420,20 +410,20 @@ class TestTransportErrorShapes:
         server.expect(Reply(raw=b"\xff\xfe"))
         config, transport = _transport(server)
 
-        assert transport.post(config.project_path("/track"), {}) == "\ufffd\ufffd"
+        assert transport.post(config.gateway_path("track"), {}) == "\ufffd\ufffd"
 
     def test_posting_on_a_closed_transport_says_so(self, server):
         config, transport = _transport(server)
         transport.close()
 
         with pytest.raises(IntemptApiError, match="^client is closed$"):
-            transport.post(config.project_path("/track"), {})
+            transport.post(config.gateway_path("track"), {})
 
     @pytest.mark.parametrize(("keep_alive", "header"), [(True, "keep-alive"), (False, "close")])
     def test_the_connection_header_follows_keep_alive(self, server, keep_alive, header):
         server.reset()
         config, transport = _transport(server, keep_alive=keep_alive)
-        transport.post(config.project_path("/track"), {})
+        transport.post(config.gateway_path("track"), {})
 
         assert server.requests[0].headers["connection"] == header
         transport.close()
@@ -441,7 +431,7 @@ class TestTransportErrorShapes:
     def test_debug_logs_the_path_and_never_the_body(self, server, logger):
         server.reset()
         config, transport = _transport(server, debug=True, logger=logger)
-        path = config.project_path("/track")
+        path = config.gateway_path("track")
         transport.post(path, {"secret": "x"})
 
         assert logger.calls["debug"] == [f"[intempt] POST {path}"]

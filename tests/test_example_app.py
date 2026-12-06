@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 
 import intempt
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply
+from tests.conftest import TOKEN, Reply
 
 #: Spawns a subprocess per test. Excluded from the mutation run; see pyproject.
 pytestmark = pytest.mark.sample
@@ -87,10 +87,7 @@ def app(server):
 
     env = {
         **os.environ,
-        "INTEMPT_ORG": ORG,
-        "INTEMPT_PROJECT": PROJECT,
-        "INTEMPT_API_KEY": API_KEY,
-        "INTEMPT_SOURCE_ID": SOURCE,
+        "INTEMPT_TOKEN": TOKEN,
         "INTEMPT_FEED_ID": "5292",
         # The sample hardcodes api.intempt.com; these two make it talk to the
         # test server instead. Anything the sample cannot be pointed at is

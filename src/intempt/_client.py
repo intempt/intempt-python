@@ -13,12 +13,14 @@ import warnings
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from urllib.parse import quote
 
 from ._buffer import Buffer
 from ._choose import Choice, Choose, ChooseContext
 from ._config import ResolvedConfig, merge_config, resolve_config
 from ._delivery import DeliveryFailure, FlushResult, deliver, event_ids
 from ._errors import IntemptConfigError
+from ._exposure import ExposureQueue
 from ._flag_surface import FlagSurface
 from ._flags import FlagContext, Flags
 from ._transport import Transport
@@ -64,11 +66,6 @@ class Consent:
         self._client._assert_open()
 
         config = self._client._config
-        if profile_id and not config.source_id:
-            raise IntemptConfigError(
-                "consent: source_id must be configured to record consent by profile_id; "
-                "pass user_id instead, or set source_id on the client"
-            )
 
         raw = options.get("timestamp")
         millis = ensure_timestamp(raw) if raw is not None else _now_ms()
@@ -90,11 +87,9 @@ class Consent:
                 "method": options.get("method"),
                 "deviceInfo": options.get("device_info"),
                 "source": "Python tracker",
-                # str(), never int(): a 19-digit snowflake loses precision.
-                "sourceId": str(config.source_id) if profile_id and config.source_id else None,
             }
         )
-        path = config.project_path("/consents/data")
+        path = config.gateway_path("consents/data")
         transport = self._client._transport
 
         def send() -> None:
@@ -160,15 +155,16 @@ class Intempt(FlagSurface):
         "Intempt client is closed. Calls after close() are not sent; create a new client."
     )
 
-    def __init__(self, **options: Any) -> None:
-        self._config = resolve_config(**options)
+    def __init__(self, token: Any = None, /, **options: Any) -> None:
+        self._config = resolve_config(token, **options)
         self._transport = Transport(self._config, self._config.credentials)
         self._opted_in = True
         self._closed = False
         #: Injectable so a test can assert the resend wait without taking it.
         self._sleep = time.sleep
-        self._flags = Flags(self._transport, lambda: self._config)
-        self._chooser = Choose(self._transport, lambda: self._config)
+        self._exposures = ExposureQueue(self._transport, lambda: self._config)
+        self._flags = Flags(self._transport, lambda: self._config, self._exposures)
+        self._chooser = Choose(self._transport, lambda: self._config, self._exposures)
 
         self._buffer: Buffer | None = None
         if self._config.batch is not None:
@@ -297,10 +293,10 @@ class Intempt(FlagSurface):
                 "fields": list(fields),
                 "limit": limit,
                 "productId": product_id,
-                "sourceId": str(self._config.source_id) if self._config.source_id else None,
             }
         )
-        return self._transport.post(self._config.project_path(f"/feeds/{feed_id}/data"), body)
+        feed = quote(feed_id, safe="")
+        return self._transport.post(self._config.gateway_path(f"feeds/{feed}/data"), body)
 
     # -- experiments and personalizations ----------------------------------
 
@@ -314,10 +310,12 @@ class Intempt(FlagSurface):
     ) -> list[Choice]:
         """The experiments and personalizations served to this person (D13).
 
-        Reads ``/optimization/choose-api``; flags are read with :meth:`variation`. Pass ``names``
-        or ``groups``: with neither, every API-channel experience the person is eligible for is
-        evaluated and exposed. Returns ``[]`` when the service cannot answer; raises only for a
-        closed client, a context with no usable identity or a malformed name.
+        One ``POST /v1/choose`` (flags ride on it; read them with :meth:`variation`). The server is
+        asked not to record an exposure: it is queued when a choice's ``body`` is read, and
+        ``disable_exposure=True`` queues none. Pass ``names`` or ``groups``: with neither, every
+        API-channel experience the person is eligible for is returned. Returns ``[]`` when the
+        service cannot answer; raises only for a closed client, a context with no ``user_id`` or a
+        malformed name.
         """
         self._assert_open()
         return self._chooser.choose(
@@ -404,11 +402,12 @@ class Intempt(FlagSurface):
     def flush(self) -> FlushResult:
         """Drain the buffer and say how many events were sent and how many were given up on.
 
-        Never raises for a delivery problem. Zeroes when batching is off.
+        Also sends the queued exposures. Never raises for a delivery problem. Zeroes when batching
+        is off.
         """
-        if self._buffer is not None:
-            return self._buffer.flush()
-        return FlushResult()
+        result = self._buffer.flush() if self._buffer is not None else FlushResult()
+        self._exposures.flush()
+        return result
 
     def close(self) -> FlushResult:
         """Flush within the close budget, then release the connection. Unusable after.
@@ -420,7 +419,7 @@ class Intempt(FlagSurface):
             return FlushResult()
         result = self._buffer.close() if self._buffer is not None else FlushResult()
         self._closed = True
-        self._flags.close()
+        self._exposures.close()
         self._transport.close()
         return result
 
@@ -450,14 +449,6 @@ class Intempt(FlagSurface):
         if event is None:
             return IDENTIFY_EVENT
         return non_blank(event, method, "event")
-
-    def _track_path(self) -> str:
-        source_id = self._config.source_id
-        if source_id:
-            from urllib.parse import quote
-
-            return self._config.project_path(f"/sources/{quote(str(source_id), safe='')}/track")
-        return self._config.project_path("/track")
 
     def _build_event(self, name: str, options: Mapping[str, Any]) -> dict[str, Any]:
         raw = options.get("timestamp")
@@ -558,7 +549,7 @@ class Intempt(FlagSurface):
                 len(events),
             )
             return False
-        self._transport.post(self._track_path(), {"track": events})
+        self._transport.post(self._config.gateway_path("track"), {"track": events})
         return True
 
 

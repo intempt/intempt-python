@@ -16,7 +16,7 @@ from ._errors import IntemptApiError, IntemptConfigError, IntemptError
 from ._flags import FlagContext, FlagDetail, FlagError, FlagErrorCode, FlagMap, FlagReason
 from ._flags_client import IntemptFlags
 from ._source_token import SourceTokenCredentials
-from ._transport import ApiKeyCredentials, Transport
+from ._transport import Transport
 
 if TYPE_CHECKING:
     from ._buffer import Buffer
@@ -53,7 +53,7 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_LAZY))
 
 
-__version__ = "4.0.0"
+__version__ = "5.0.0"
 
 __all__ = [
     "Intempt",
@@ -65,7 +65,6 @@ __all__ = [
     "DeliveryFailure",
     "FlushResult",
     "ResolvedConfig",
-    "ApiKeyCredentials",
     "SourceTokenCredentials",
     "Transport",
     "Buffer",

@@ -1,22 +1,23 @@
-"""``choose()``: experiments and personalizations over ``/optimization/choose-api`` (D13).
+"""``choose()``: experiments and personalizations over ``POST /v1/choose`` (D13).
 
 One call, as intempt-node's ``choose``: a runtime failure resolves to no choices after one log line
-(the caller renders its fallback, which is what an unserved experiment looks like); only a malformed
-call raises.
+(the caller renders its fallback, which is what an unserved experiment looks like); only a
+malformed call raises.
 """
 
 from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from intempt import Choice, ChooseContext, FlagContext, IntemptConfigError
-from tests.conftest import ORG, PROJECT, SOURCE, Reply
+from tests.conftest import Reply
 
-CHOOSE = f"/v1/{ORG}/projects/{PROJECT}/optimization/choose-api"
+CHOOSE = "/v1/choose"
 CTX = ChooseContext(user_id="u-1")
 
 
@@ -35,24 +36,23 @@ class TestTheRequest:
 
         assert server.requests[-1].path == CHOOSE
         assert server.requests[-1].body == {
-            "identification": {"userId": "u-1", "profileId": "p-1", "sourceId": SOURCE},
+            "identification": {"userId": "u-1", "profileId": "p-1"},
             "names": ["hero"],
             "groups": ["home"],
             "device": "all",
             "sessionId": "s-1",
+            "exposure": False,
         }
 
     def test_leaves_out_what_was_not_given(self, client, server):
         server.expect(_choices())
-        client(source_id=None).choose(CTX)
+        client().choose(CTX)
 
-        assert server.requests[-1].body == {"identification": {"userId": "u-1"}, "device": "all"}
-
-    def test_disable_exposure_sends_exposure_false(self, client, server):
-        server.expect(_choices())
-        client().choose(CTX, names=["hero"], disable_exposure=True)
-
-        assert server.requests[-1].body["exposure"] is False
+        assert server.requests[-1].body == {
+            "identification": {"userId": "u-1"},
+            "device": "all",
+            "exposure": False,
+        }
 
     def test_a_tuple_of_names_is_sent_as_a_list(self, client, server):
         server.expect(_choices())
@@ -62,23 +62,20 @@ class TestTheRequest:
 
     def test_a_flag_context_is_accepted(self, client, server):
         server.expect(_choices())
-        client().choose(FlagContext(profile_id="p-1", session_id="s-1"), names=["hero"])
+        client().choose(FlagContext(user_id="u-1", session_id="s-1"), names=["hero"])
 
-        assert server.requests[-1].body["identification"] == {
-            "profileId": "p-1",
-            "sourceId": SOURCE,
-        }
+        assert server.requests[-1].body["identification"] == {"userId": "u-1"}
+        assert server.requests[-1].body["sessionId"] == "s-1"
 
     def test_any_object_with_a_user_id_is_a_context(self, client, server):
-        from types import SimpleNamespace
-
         server.expect(_choices())
-        client(source_id=None).choose(SimpleNamespace(user_id="u-1"), names=["hero"])
+        client().choose(SimpleNamespace(user_id="u-1"), names=["hero"])
 
         assert server.requests[-1].body == {
             "identification": {"userId": "u-1"},
             "names": ["hero"],
             "device": "all",
+            "exposure": False,
         }
 
     def test_bounded_by_the_flag_timeout(self, client, server, logger):
@@ -115,7 +112,7 @@ class TestTheAnswer:
             )
         ]
 
-    def test_production_shape_has_only_name_group_and_body(self, client, server):
+    def test_a_row_with_only_name_group_and_body(self, client, server):
         server.expect(_choices({"name": "hero", "body": None}))
         choice = client().choose(CTX, names=["hero"])[0]
 
@@ -140,6 +137,11 @@ class TestTheAnswer:
     def test_a_row_without_a_string_name_is_skipped(self, client, server):
         server.expect(_choices({"body": 1}, {"name": 5, "body": 2}, None, "x", {"name": "ok"}))
         assert client().choose(CTX) == [Choice(name="ok", body=None)]
+
+    def test_a_choice_is_equal_only_to_a_choice_with_the_same_fields(self):
+        assert Choice(name="a", body=1) == Choice(name="a", body=1)
+        assert Choice(name="a", body=1) != Choice(name="a", body=2)
+        assert Choice(name="a", body=1) != "a"
 
 
 class TestFailure:
@@ -173,19 +175,19 @@ class TestFailure:
 
 class TestMalformedCall:
     @pytest.mark.parametrize(
-        ("context", "source_id"),
+        "context",
         [
-            (ChooseContext(), SOURCE),
-            (ChooseContext(user_id="  "), SOURCE),
-            (ChooseContext(profile_id="p-1"), None),
-            (ChooseContext(session_id="s-1"), SOURCE),
-            (None, SOURCE),
-            ({"user_id": "u-1"}, SOURCE),
+            ChooseContext(),
+            ChooseContext(user_id="  "),
+            ChooseContext(profile_id="p-1"),
+            ChooseContext(session_id="s-1"),
+            None,
+            {"user_id": "u-1"},
         ],
     )
-    def test_no_usable_identity_raises(self, client, server, context, source_id):
-        with pytest.raises(IntemptConfigError, match="choose: context needs either user_id"):
-            client(source_id=source_id).choose(context)
+    def test_no_usable_identity_raises(self, client, server, context):
+        with pytest.raises(IntemptConfigError, match="choose: context needs a user_id"):
+            client().choose(context)
         assert server.requests == []
 
     @pytest.mark.parametrize("field", ["names", "groups"])
@@ -195,12 +197,22 @@ class TestMalformedCall:
             client().choose(CTX, **{field: value})
         assert server.requests == []
 
-    @pytest.mark.parametrize("field", ["names", "groups"])
     @pytest.mark.parametrize("entry", ["has space", "dot.ted", "", 5, None, "k\n"])
-    def test_an_entry_the_service_would_refuse_raises(self, client, server, field, entry):
-        with pytest.raises(IntemptConfigError, match=rf"choose: {field} entries must match"):
-            client().choose(CTX, **{field: ["ok", entry]})
+    def test_a_name_the_service_would_refuse_raises(self, client, server, entry):
+        with pytest.raises(IntemptConfigError, match="choose: names entries must match"):
+            client().choose(CTX, names=["ok", entry])
         assert server.requests == []
+
+    @pytest.mark.parametrize("entry", [5, None, b"x"])
+    def test_a_group_that_is_not_a_string_raises(self, client, server, entry):
+        with pytest.raises(IntemptConfigError, match="choose: groups entries must be strings"):
+            client().choose(CTX, groups=["ok", entry])
+        assert server.requests == []
+
+    def test_a_group_is_not_held_to_the_name_pattern(self, client, server):
+        server.expect(_choices())
+        assert client().choose(CTX, groups=["home page"]) == []
+        assert server.requests[-1].body["groups"] == ["home page"]
 
     def test_the_bad_entry_is_quoted(self, client):
         with pytest.raises(IntemptConfigError, match=r"got 'dot\.ted'"):

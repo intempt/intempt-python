@@ -63,6 +63,17 @@ def compact(mapping: Mapping[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in mapping.items() if v is not None}
 
 
+def identification(context: Any) -> dict[str, Any]:
+    """The ``identification`` block of a choose or expose body: userId and profileId only. The
+    gateway supplies the source, so ``sourceId`` is never sent (plan.md Decisions 6 Dec 32a)."""
+    return compact(
+        {
+            "userId": getattr(context, "user_id", None),
+            "profileId": getattr(context, "profile_id", None),
+        }
+    )
+
+
 def assert_logger(logger: Any) -> None:
     """Reject a logger that would blow up the first time something goes wrong.
 
