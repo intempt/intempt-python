@@ -24,7 +24,14 @@ from ._exposure import ExposureQueue
 from ._flag_surface import FlagSurface
 from ._flags import FlagContext, Flags
 from ._transport import Transport
-from ._util import chunk, compact, ensure_timestamp, non_blank, require_identifier
+from ._util import (
+    chunk,
+    compact,
+    ensure_timestamp,
+    non_blank,
+    require_identifier,
+    visitor_headers,
+)
 
 #: Reserved event name the platform interprets as an identity write.
 IDENTIFY_EVENT = "Identify"
@@ -296,7 +303,11 @@ class Intempt(FlagSurface):
             }
         )
         feed = quote(feed_id, safe="")
-        return self._transport.post(self._config.gateway_path(f"feeds/{feed}/data"), body)
+        return self._transport.post(
+            self._config.gateway_path(f"feeds/{feed}/data"),
+            body,
+            headers=visitor_headers(identity["id"]),
+        )
 
     # -- experiments and personalizations ----------------------------------
 
