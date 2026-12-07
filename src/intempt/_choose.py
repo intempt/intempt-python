@@ -22,6 +22,7 @@ from typing import Any
 from ._config import ResolvedConfig
 from ._errors import IntemptApiError, IntemptConfigError
 from ._exposure import ExposureQueue
+from ._flags import FlagError
 from ._transport import Transport
 from ._util import compact, identification
 
@@ -152,6 +153,7 @@ class Choose:
             status = exc.status if isinstance(exc, IntemptApiError) else None
             if status in (401, 403):
                 config.logger.error(message)
+                self._notify_auth(config, status)
             else:
                 config.logger.warning(message)
             return []
@@ -164,6 +166,18 @@ class Choose:
             return []
         parsed = (self._parse_one(row, context, disable_exposure) for row in choices)
         return [choice for choice in parsed if choice is not None]
+
+    @staticmethod
+    def _notify_auth(config: ResolvedConfig, status: int) -> None:
+        """C-SDK-CHOOSE-AUTH: a refused token reaches the flag-error hook as kind ``auth``, as a
+        flag read does; the return value stays ``[]``."""
+        hook = config.on_flag_error
+        if hook is None:
+            return
+        try:
+            hook(FlagError(key=None, kind="auth", status=status))
+        except Exception:
+            config.logger.error("[intempt] on_flag_error raised", exc_info=True)
 
     def _parse_one(self, row: Any, context: Any, disable_exposure: bool) -> Choice | None:
         if not isinstance(row, Mapping):
