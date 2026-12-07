@@ -161,6 +161,31 @@ class TestFailure:
         assert logger.has("error", f"responded {status}")
         assert logger.calls["warning"] == []
 
+    @pytest.mark.parametrize("status", [401, 403])
+    def test_a_refused_key_fires_the_flag_error_hook_as_auth(self, client, server, status):
+        server.expect(Reply(status=status))
+        errors: list[Any] = []
+
+        assert client(on_flag_error=errors.append).choose(CTX, names=["hero"]) == []
+        assert [(e.kind, e.status) for e in errors] == [("auth", status)]
+
+    @pytest.mark.parametrize("status", [400, 404, 429, 500])
+    def test_other_failures_do_not_fire_the_flag_error_hook(self, client, server, status):
+        server.expect(Reply(status=status))
+        errors: list[Any] = []
+
+        assert client(on_flag_error=errors.append).choose(CTX, names=["hero"]) == []
+        assert errors == []
+
+    def test_a_raising_hook_still_returns_no_choices(self, client, server, logger):
+        server.expect(Reply(status=401))
+
+        def boom(error: Any) -> None:
+            raise RuntimeError("hook")
+
+        assert client(on_flag_error=boom).choose(CTX, names=["hero"]) == []
+        assert logger.has("error", "on_flag_error raised")
+
     def test_an_unreachable_service_is_no_choices(self, client, logger):
         assert client(host="127.0.0.1:1").choose(CTX, names=["hero"]) == []
         assert logger.has("warning", "choose: request failed")
