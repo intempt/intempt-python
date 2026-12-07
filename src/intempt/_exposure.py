@@ -23,7 +23,7 @@ from typing import Any
 from ._config import ResolvedConfig
 from ._errors import IntemptApiError
 from ._transport import Transport
-from ._util import compact
+from ._util import compact, visitor_headers
 
 #: C-5.7: one ``POST /v1/expose`` carries 1..100 items.
 MAX_BATCH = 100
@@ -164,7 +164,12 @@ class ExposureQueue:
         )
         config = self._config()
         try:
-            self._transport.post(config.gateway_path("expose"), body, timeout=config.flag_timeout)
+            self._transport.post(
+                config.gateway_path("expose"),
+                body,
+                timeout=config.flag_timeout,
+                headers=visitor_headers(identification),
+            )
         except Exception as exc:
             status = exc.status if isinstance(exc, IntemptApiError) else None
             self._warn(f"exposures were not recorded ({status or 'network'})")

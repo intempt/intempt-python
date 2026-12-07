@@ -11,6 +11,7 @@ Licensed under the Apache License, Version 2.0.
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import math
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any, TypeVar
@@ -72,6 +73,20 @@ def identification(context: Any) -> dict[str, Any]:
             "profileId": getattr(context, "profile_id", None),
         }
     )
+
+
+VISITOR_HEADER = "X-Intempt-Session"
+
+
+def visitor_headers(visitor: Any) -> dict[str, str]:
+    """C-SDK-VISITOR-KEY: the gateway's per-visitor limiter keys on this header, so a server SDK
+    serving many end users is not counted as one client IP. ``visitor`` is an ``identification``
+    block or a bare id; the user id wins over the profile id, and the raw id is never sent."""
+    if isinstance(visitor, Mapping):
+        visitor = visitor.get("userId") or visitor.get("profileId")
+    if not isinstance(visitor, str) or not visitor:
+        return {}
+    return {VISITOR_HEADER: hashlib.sha256(visitor.encode("utf-8")).hexdigest()}
 
 
 def assert_logger(logger: Any) -> None:

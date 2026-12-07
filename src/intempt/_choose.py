@@ -24,7 +24,7 @@ from ._errors import IntemptApiError, IntemptConfigError
 from ._exposure import ExposureQueue
 from ._flags import FlagError
 from ._transport import Transport
-from ._util import compact, identification
+from ._util import compact, identification, visitor_headers
 
 _NAME_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
@@ -253,5 +253,8 @@ class Choose:
             }
         )
         return self._transport.post(
-            config.gateway_path("choose"), body, timeout=config.flag_timeout
+            config.gateway_path("choose"),
+            body,
+            timeout=config.flag_timeout,
+            headers=visitor_headers(body.get("identification")),
         )

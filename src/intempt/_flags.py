@@ -38,7 +38,7 @@ from ._config import ResolvedConfig
 from ._errors import IntemptApiError
 from ._exposure import ExposureQueue
 from ._transport import Transport
-from ._util import identification
+from ._util import identification, visitor_headers
 
 #: Why a read returned what it did: the server's reason passed through unmapped (F6) --
 #: ``targeted``, ``not_targeted``, ``not_in_rollout``, ``off``, ``killed``, ``not_client_side`` --
@@ -438,7 +438,10 @@ class Flags:
         body = {k: v for k, v in body.items() if v is not None}
         try:
             reply = self._transport.post(
-                config.gateway_path("choose"), body, timeout=config.flag_timeout
+                config.gateway_path("choose"),
+                body,
+                timeout=config.flag_timeout,
+                headers=visitor_headers(body["identification"]),
             )
         except Exception as exc:
             return None, self._failed(classify(error_key, exc))

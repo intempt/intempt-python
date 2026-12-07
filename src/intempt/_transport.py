@@ -19,6 +19,7 @@ import json
 import socket
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from ._config import ResolvedConfig
@@ -145,7 +146,14 @@ class Transport:
         conn.request("POST", path, body=payload, headers=headers)
         return conn.getresponse()
 
-    def post(self, path: str, body: Any, *, timeout: float | None = None) -> Any:
+    def post(
+        self,
+        path: str,
+        body: Any,
+        *,
+        timeout: float | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> Any:
         """POST JSON, return the decoded body. Raises IntemptApiError on failure.
 
         ``timeout`` replaces the configured one for this request and also bounds the wait for a
@@ -154,6 +162,7 @@ class Transport:
         """
         payload = json.dumps(body, default=_json_default).encode("utf-8")
         headers = {
+            **(headers or {}),
             "Content-Type": "application/json",
             "Content-Length": str(len(payload)),
             "Authorization": self._credentials.authorization_header(),
