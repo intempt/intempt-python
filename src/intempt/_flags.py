@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ._config import ResolvedConfig
-from ._errors import IntemptApiError
+from ._errors import FlagError, IntemptApiError
 from ._exposure import ExposureQueue
 from ._transport import Transport
 from ._util import identification, visitor_headers
@@ -45,7 +45,6 @@ from ._util import identification, visitor_headers
 #: or ``error`` when the read failed, or ``cached`` when a failed read served the last-known value.
 #: A plain ``str``, so a reason the server adds later reaches the caller.
 FlagReason = str
-FlagErrorKind = Literal["auth", "bad_request", "server", "timeout", "network", "parse"]
 FlagErrorCode = Literal["FLAG_NOT_FOUND", "TYPE_MISMATCH", "TARGETING_KEY_MISSING", "GENERAL"]
 
 #: An answer without a reason (an older server, F6 #4) reads ``off``, as every answer did before.
@@ -102,15 +101,6 @@ def _is_int(value: Any) -> bool:
 
 def _int_or_none(value: Any) -> int | None:
     return value if _is_int(value) else None
-
-
-@dataclass(frozen=True)
-class FlagError:
-    """Why a read fell back to the default (INT-7454). ``key`` is None for ``all_flags``."""
-
-    key: str | None
-    kind: FlagErrorKind
-    status: int | None = None
 
 
 @dataclass(frozen=True)

@@ -20,9 +20,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from ._config import ResolvedConfig
-from ._errors import IntemptApiError, IntemptConfigError
+from ._errors import FlagError, IntemptApiError, IntemptConfigError
 from ._exposure import ExposureQueue
-from ._flags import FlagError
 from ._transport import Transport
 from ._util import compact, identification, visitor_headers
 
