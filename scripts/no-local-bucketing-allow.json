@@ -1,1 +1,4 @@
-{}
+{
+  "src/intempt/_util.py:14": "Non-bucketing: sha256 of the visitor id is the X-Intempt-Session gateway rate-limiter key (C-SDK-VISITOR-KEY). It is not combined with an experience id and no modulo is taken, so the server still assigns the variant.",
+  "src/intempt/_util.py:89": "Non-bucketing: sha256 of the visitor id is the X-Intempt-Session gateway rate-limiter key (C-SDK-VISITOR-KEY). It is not combined with an experience id and no modulo is taken, so the server still assigns the variant."
+}
