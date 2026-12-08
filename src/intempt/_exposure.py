@@ -127,6 +127,12 @@ class ExposureQueue:
             self._submit(group)
 
     def _submit(self, group: Group) -> None:
+        identification, session_id, items = group
+        if len(items) > MAX_BATCH:
+            # A requeued batch merged with newer adds can pass the C-5.7 cap.
+            for start in range(0, len(items), MAX_BATCH):
+                self._submit((identification, session_id, items[start : start + MAX_BATCH]))
+            return
         with self._lock:
             if self._thread is None:
                 self._thread = threading.Thread(

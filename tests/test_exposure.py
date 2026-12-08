@@ -163,6 +163,19 @@ def test_a_batch_that_never_left_the_machine_is_kept_and_sent_by_the_next_flush(
     assert [r.body["exposures"] for r in server.requests] == [[{"key": "f", "variationId": 1}]]
 
 
+def test_a_requeued_batch_merged_with_new_adds_is_sent_in_posts_of_at_most_100(client, server):
+    q = _queue(client)
+    for i in range(60):
+        q.add(WHO, None, {"key": f"b{i}", "variationId": 1})
+    q._requeue((dict(WHO), None, [{"key": f"a{i}", "variationId": 1} for i in range(60)]))
+
+    q.flush()
+
+    sizes = [len(r.body["exposures"]) for r in server.requests]
+    assert max(sizes) <= 100
+    assert sum(sizes) == 120
+
+
 def test_a_batch_the_server_answered_with_an_error_is_dropped(client, server):
     server.expect(Reply(500, "{}"))
     q = _queue(client)
