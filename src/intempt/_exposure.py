@@ -52,6 +52,7 @@ class ExposureQueue:
         self._pending: queue.Queue[Group | None] = queue.Queue(_PENDING_MAX)
         self._thread: threading.Thread | None = None
         self._closed = False
+        self._closing = False
         self._warned = False
 
     def add(
@@ -88,6 +89,7 @@ class ExposureQueue:
         with self._lock:
             if self._closed:
                 return
+            self._closing = True
         self.flush()
         with self._lock:
             self._closed = True
@@ -171,8 +173,26 @@ class ExposureQueue:
                 headers=visitor_headers(identification),
             )
         except Exception as exc:
+            # No byte of the request left the machine, so a resend cannot duplicate; a reached or
+            # ambiguous failure stays dropped (Beso, 2026-12-08).
+            if isinstance(exc, IntemptApiError) and not exc.reached and self._requeue(group):
+                return
             status = exc.status if isinstance(exc, IntemptApiError) else None
             self._warn(f"exposures were not recorded ({status or 'network'})")
+
+    def _requeue(self, group: Group) -> bool:
+        identification, session_id, items = group
+        with self._lock:
+            if self._closing or self._closed:
+                return False
+            group_id = json.dumps([identification, session_id], sort_keys=True)
+            queued = self._groups.get(group_id)
+            if queued is None:
+                self._groups[group_id] = group
+            else:
+                queued[2][:0] = items
+            self._arm()
+        return True
 
     def _warn(self, message: str) -> None:
         if self._warned:

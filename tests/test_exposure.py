@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import socket
 import threading
 import time
 
@@ -137,3 +139,34 @@ def test_concurrent_adds_lose_nothing(client, server):
     [t.join() for t in threads]
     q.flush()
     assert sum(len(r.body["exposures"]) for r in server.requests) == 200
+
+
+def test_a_batch_that_never_left_the_machine_is_kept_and_sent_by_the_next_flush(client, server):
+    c = client()
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    dead_port = probe.getsockname()[1]
+    probe.close()
+    live = c._config
+    dead = dataclasses.replace(live, host="127.0.0.1", port=dead_port)
+    current = [dead]
+    c._transport.set_config(dead)
+    q = ExposureQueue(c._transport, lambda: current[0], interval=60.0)
+    q.add(WHO, None, {"key": "f", "variationId": 1})
+
+    q.flush()
+    assert server.requests == []
+
+    current[0] = live
+    c._transport.set_config(live)
+    q.flush()
+    assert [r.body["exposures"] for r in server.requests] == [[{"key": "f", "variationId": 1}]]
+
+
+def test_a_batch_the_server_answered_with_an_error_is_dropped(client, server):
+    server.expect(Reply(500, "{}"))
+    q = _queue(client)
+    q.add(WHO, None, {"key": "f", "variationId": 1})
+    q.flush()
+    q.flush()
+    assert len(server.requests) == 1

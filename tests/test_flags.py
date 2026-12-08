@@ -693,7 +693,7 @@ class TestAllFlags:
         assert len(lines) == 1
         assert "(500)" in lines[0]
 
-    def test_a_network_failed_exposure_names_no_status(self, client, logger):
+    def test_a_refused_exposure_is_kept_then_warned_when_close_drops_it(self, client, logger):
         c = client(host="127.0.0.1:1")
         flags = FlagMap(
             {"a": 1},
@@ -702,7 +702,9 @@ class TestAllFlags:
         )
         flags["a"]
         c._exposures.flush()
+        assert not logger.has("warning", "exposures were not recorded")
 
+        c._exposures.close()
         assert logger.has("warning", "exposures were not recorded (network)")
 
     def test_nothing_is_exposed_after_close(self, client, server, logger):
