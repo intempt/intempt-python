@@ -20,12 +20,8 @@ Requires Python 3.9 or newer. No runtime dependencies.
 ```python
 from intempt import Intempt
 
-intempt = Intempt(
-    org="my-org",
-    project="my-project",
-    api_key=os.environ["INTEMPT_API_KEY"],  # "<prefix>.<secret>"
-    source_id="684508596718616576",
-)
+# The 24-character source token created with the source. It is a secret: keep it on the server.
+intempt = Intempt(os.environ["INTEMPT_TOKEN"])
 
 intempt.track("purchase", user_id="user@example.com", properties={"total": 99.99})
 
@@ -76,9 +72,7 @@ no event buffer, no exit hook, and no import of the tracking code.
 ```python
 from intempt import FlagContext, IntemptFlags
 
-with IntemptFlags(
-    org="my-org", project="my-project", api_key=os.environ["INTEMPT_API_KEY"]
-) as flags:
+with IntemptFlags(os.environ["INTEMPT_TOKEN"]) as flags:
     if flags.bool_variation("new_checkout", FlagContext(user_id="user@example.com"), False):
         ...
 ```
@@ -113,9 +107,7 @@ Off by default. Turn it on for a long-lived process:
 from intempt import Intempt, BatchOptions
 
 intempt = Intempt(
-    org="my-org",
-    project="my-project",
-    api_key=key,
+    token,
     batch=BatchOptions(size=50, flush_ms=5_000, max_queue=10_000),
 )
 

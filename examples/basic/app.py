@@ -2,10 +2,7 @@
 
 Run it against a real project:
 
-    export INTEMPT_ORG=my-org
-    export INTEMPT_PROJECT=my-project
-    export INTEMPT_API_KEY='prefix.secret'
-    export INTEMPT_SOURCE_ID=684508596718616576
+    export INTEMPT_TOKEN=<the 24-character source token>
     export INTEMPT_FEED_ID=5292          # optional, enables /recommend
     python examples/basic/app.py
 
@@ -41,11 +38,7 @@ log = logging.getLogger("sample")
 
 
 def build_client() -> Intempt:
-    missing = [
-        name
-        for name in ("INTEMPT_ORG", "INTEMPT_PROJECT", "INTEMPT_API_KEY")
-        if not os.environ.get(name)
-    ]
+    missing = [name for name in ("INTEMPT_TOKEN",) if not os.environ.get(name)]
     if missing:
         sys.exit("missing environment: " + ", ".join(missing))
 
@@ -57,10 +50,7 @@ def build_client() -> Intempt:
     # nobody can test, including its author — the first version of this file
     # hardcoded both and had never been run.
     return Intempt(
-        org=os.environ["INTEMPT_ORG"],
-        project=os.environ["INTEMPT_PROJECT"],
-        api_key=os.environ["INTEMPT_API_KEY"],
-        source_id=os.environ.get("INTEMPT_SOURCE_ID"),
+        token=os.environ["INTEMPT_TOKEN"],
         host=os.environ.get("INTEMPT_HOST") or "api.intempt.com",
         scheme=os.environ.get("INTEMPT_SCHEME") or "https",
         # Batching is right for a long-lived server: it trades a little latency

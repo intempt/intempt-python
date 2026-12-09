@@ -1,22 +1,22 @@
-"""Feature flags over the audience-service flag routes (F32), with intempt-node as the reference.
+"""Feature flags over ``POST /v1/choose`` (C-7.2b SL-P3; plan.md Decisions 6 Dec 18, 30).
 
-Imports only the shared core (config, transport, errors, util) and the stream; tracking never
-imports this module and this module never imports tracking (F33). ``tests/test_flag_module.py``
-pins that.
+A flag read is one ``/v1/choose`` with ``names: [key]`` and ``exposure: false``; the value is read
+from the answer's ``flags`` map by ``_parse_flag``, the ONLY place that knows the answer's shape.
+The shape (``flags: {key: {value, valueType, variationId, variant}}``) is UNVERIFIED until
+audience-service builds it (NSDK-5-N1). The exposure is queued when the value is read, never on
+fetch. There is no stream, no ``/flags/*`` call and no local rule engine.
+
+Imports only the shared core (config, transport, errors, util, exposure); tracking never imports
+this module and this module never imports tracking (F33). ``tests/test_flag_module.py`` pins that.
 
 The cross-SDK rules that shape it (``intempt-swift/docs/SDK-API-CONTRACT.md``, PLAN-ROWS F6, F15,
-F30, F32, S11):
+F30, S11):
 
 1. ``default_value`` is REQUIRED. It is what a caller receives on a network failure, a timeout, an
    unknown key or a malformed answer.
 2. No flag read raises for a runtime problem or a caller mistake (S11). A bad key, an unusable
    context or a wrong-typed value returns the default with ``reason="error"`` and an OpenFeature
    ``error_code``, and is logged once per key so a typo stays visible. A closed client still raises.
-3. Evaluation is REMOTE only. There is no local rule engine and no flag store to poll.
-
-A flag is never read through ``/optimization/choose-api`` (D20): that route serves experiments and
-personalizations, read by ``Intempt.choose()``. Once audience-service stops serving flags there, a
-read through it would return only the default.
 
 Copyright 2026 Intempt Technologies
 Licensed under the Apache License, Version 2.0.
@@ -24,10 +24,8 @@ Licensed under the Apache License, Version 2.0.
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
-import queue
 import re
 import socket
 import threading
@@ -37,17 +35,16 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from ._config import ResolvedConfig
-from ._errors import IntemptApiError
-from ._flag_stream import FlagStream, Scheduler, daemon_timer
+from ._errors import FlagError, IntemptApiError
+from ._exposure import ExposureQueue
 from ._transport import Transport
-from ._util import compact
+from ._util import identification, visitor_headers
 
 #: Why a read returned what it did: the server's reason passed through unmapped (F6) --
 #: ``targeted``, ``not_targeted``, ``not_in_rollout``, ``off``, ``killed``, ``not_client_side`` --
 #: or ``error`` when the read failed, or ``cached`` when a failed read served the last-known value.
 #: A plain ``str``, so a reason the server adds later reaches the caller.
 FlagReason = str
-FlagErrorKind = Literal["auth", "bad_request", "server", "timeout", "network", "parse"]
 FlagErrorCode = Literal["FLAG_NOT_FOUND", "TYPE_MISMATCH", "TARGETING_KEY_MISSING", "GENERAL"]
 
 #: An answer without a reason (an older server, F6 #4) reads ``off``, as every answer did before.
@@ -58,30 +55,17 @@ UNANSWERED: FlagReason = "off"
 #: newline.
 KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 
-#: The flag routes take choose-api's ``Identification`` and answer 400 unless it names a visitor.
-IDENTITY_REQUIREMENT = (
-    "context needs either user_id, or profile_id together with a source_id configured on the client"
-)
+IDENTITY_REQUIREMENT = "context needs a user_id"
 
-#: F15: the last-known value is served when a read fails, for up to a day. While the stream is
-#: connected an answer younger than FRESH_TTL_S is served without asking, because the stream drops
-#: a changed key at once. At most CACHE_MAX entries per client, oldest dropped.
+#: F15: the last-known value is served when a read fails, for up to a day; at most CACHE_MAX
+#: entries per client, oldest dropped.
 CACHE_TTL_S = 24 * 60 * 60
-FRESH_TTL_S = 60
 CACHE_MAX = 10_000
 
 _WARNED_MAX = 1_000
-#: Exposures waiting for the one sender thread. Past this they are dropped: a lost exposure costs
-#: one data point, an unbounded queue behind a dead service costs memory.
-_EXPOSE_QUEUE_MAX = 1_000
-
-_EVALUATE = "/flags/evaluate"
-_ALL = "/flags/all"
-_EXPOSE = "/flags/expose"
-_STREAM = "/flags/stream"
 
 #: Failures the service may recover from. Not a 400/404 (the request or the flag is wrong, and a
-#: deleted flag must stop serving) and not a 401/403 (a misconfigured key is not an outage).
+#: deleted flag must stop serving) and not a 401/403 (a misconfigured token is not an outage).
 _FALLBACK_KINDS = frozenset({"timeout", "network", "server", "parse"})
 
 
@@ -89,27 +73,17 @@ _FALLBACK_KINDS = frozenset({"timeout", "network", "server", "parse"})
 class FlagContext:
     """Who is being evaluated. One stable identifier the caller holds constant.
 
-    ``profile_id`` is the anonymous/device identifier, paired with the client's ``source_id``.
-    When it is present with a source id it is the identifier the platform buckets on and
-    ``user_id`` is ignored, so a caller that sometimes passes it re-buckets people: pass ONE
-    identifier and hold it constant.
+    ``profile_id`` is the anonymous/device identifier; a read still needs a ``user_id`` (as
+    intempt-node's). ``session_id`` is recorded on the flag's exposure. It is never an identifier:
+    a context with only a ``session_id`` returns the default.
 
-    ``session_id`` is recorded on the flag's exposure (``/flags/evaluate`` and ``/flags/expose``).
-    It is never an identifier: a context with only a ``session_id`` returns the default.
-
-    There is no ``account_id``: ``Identification`` carries ``sourceId``/``profileId``/``userId``
-    and nothing else, so a value set here would be silently dropped rather than used.
+    There is no ``account_id``: ``Identification`` carries ``profileId``/``userId`` and nothing
+    else, so a value set here would be silently dropped rather than used.
     """
 
     user_id: str | None = None
     profile_id: str | None = None
     session_id: str | None = None
-
-    def has_identity(self, source_id: str | None) -> bool:
-        """A non-blank ``user_id``, or a non-blank ``profile_id`` with a configured source id."""
-        if _present(self.user_id):
-            return True
-        return _present(self.profile_id) and _present(source_id)
 
 
 def _present(value: Any) -> bool:
@@ -125,13 +99,8 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-@dataclass(frozen=True)
-class FlagError:
-    """Why a read fell back to the default (INT-7454). ``key`` is None for ``all_flags``."""
-
-    key: str | None
-    kind: FlagErrorKind
-    status: int | None = None
+def _int_or_none(value: Any) -> int | None:
+    return value if _is_int(value) else None
 
 
 @dataclass(frozen=True)
@@ -237,48 +206,28 @@ def _typed(flag: Mapping[str, Any], default: Any, reason: str | None = None) -> 
     return FlagDetail(value, **fields)
 
 
-def _cache_key(key: str, context: FlagContext, source_id: str | None) -> str:
-    """The identity the server buckets on: source + profile when both are present, else the user.
-
-    JSON-encoded so no key/id pair can collide with another.
-    """
-    if _present(context.profile_id) and source_id is not None:
-        return json.dumps([key, "profile", source_id, context.profile_id])
-    return json.dumps([key, "user", context.user_id])
+def _parse_flag(reply: Any, key: str) -> Mapping[str, Any] | None:
+    """The one function that knows where a flag sits in a choose answer."""
+    flags = reply.get("flags") if isinstance(reply, dict) else None
+    entry = flags.get(key) if isinstance(flags, dict) else None
+    return entry if isinstance(entry, dict) else None
 
 
 @dataclass
 class _Entry:
-    key: str
     flag: Mapping[str, Any]
     at: float
-    #: When the read that produced it began: an answer older than the current connection is stale.
-    started: float
-    #: False when the stream was down, or dropped the key, while the read was in flight.
-    trusted: bool
-    #: False for a /flags/all answer, which recorded no exposure: it may serve an unexposed read
-    #: but never one that is owed an exposure (D13).
-    exposed: bool = True
-    #: The session of the exposing read. The key omits it so the 24 h outage fallback stays
-    #: shared, so a hit for another session must be refused or its exposure is never recorded.
-    session_id: str | None = None
 
 
-class _Read:
-    """A read in flight, so a drop that lands mid-request keeps its answer from being trusted."""
-
-    __slots__ = ("key", "stale")
-
-    def __init__(self, key: str) -> None:
-        self.key = key
-        self.stale = False
+def _cache_key(key: str, context: FlagContext) -> str:
+    return json.dumps([key, context.user_id])
 
 
 class FlagMap(Mapping[str, Any]):
     """``all_flags``: every flag returned for this person, and the exposure of what is read.
 
-    ``/flags/all`` records nothing (F32 hybrid exposure), so the map reports it: the first read of
-    each served key sends ``/flags/expose`` once for this map, in the background. A read is
+    The fetch records nothing (``exposure: false``), so the map reports it: the first read of each
+    served key queues one exposure for this map, sent in the background. A read is
     ``m[key]``, ``m.get(key)``, or anything that reads every value (``items()``, ``values()``,
     ``dict(m)``, ``==``). Listing keys, ``len`` and ``in`` read nothing and expose nothing.
     Not a ``dict``: ``json.dumps`` needs ``dict(m)``, which exposes every served key.
@@ -316,43 +265,6 @@ class FlagMap(Mapping[str, Any]):
         return f"FlagMap(keys={list(self._values)!r})"
 
 
-class _Sender:
-    """One daemon thread sending exposures, so a read never waits on one.
-
-    Daemon, and bounded, on purpose: a pool's workers are joined at interpreter exit after they
-    drain their queue, which behind a dead service is one flag timeout per queued exposure.
-    """
-
-    def __init__(self) -> None:
-        self._queue: queue.Queue[Callable[[], None] | None] = queue.Queue(_EXPOSE_QUEUE_MAX)
-        self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
-
-    def submit(self, task: Callable[[], None]) -> bool:
-        with self._lock:
-            if self._thread is None:
-                self._thread = threading.Thread(
-                    target=self._run, name="intempt-flag-expose", daemon=True
-                )
-                self._thread.start()
-        try:
-            self._queue.put_nowait(task)
-        except queue.Full:
-            return False
-        return True
-
-    def close(self) -> None:
-        with contextlib.suppress(queue.Full):
-            self._queue.put_nowait(None)
-
-    def _run(self) -> None:
-        while True:
-            task = self._queue.get()
-            if task is None:
-                return
-            task()
-
-
 class Flags:
     """The flag evaluator behind ``Intempt``'s flag methods."""
 
@@ -360,50 +272,22 @@ class Flags:
         self,
         transport: Transport,
         config: Callable[[], ResolvedConfig],
+        exposures: ExposureQueue,
         *,
         clock: Callable[[], float] = time.monotonic,
-        schedule: Scheduler = daemon_timer,
     ) -> None:
         self._transport = transport
         self._config = config
+        self._exposures = exposures
         self._clock = clock
         self._cache_max = CACHE_MAX
         self._lock = threading.Lock()
         self._cache: dict[str, _Entry] = {}
-        self._pending: set[_Read] = set()
         self._warned: set[str] = set()
         self._auth_logged = False
-        self._connected_at = 0.0
-        self._stream_events = 0
-        self._closed = False
-        self._sender = _Sender()
-        self._stream = FlagStream(
-            open_stream=lambda on_open, on_message, on_close: transport.open_stream(
-                config().project_path(_STREAM), on_open, on_message, on_close
-            ),
-            on_change=self._drop,
-            on_state=self._on_state,
-            schedule=schedule,
-        )
-
-    def close(self) -> None:
-        """Ends the stream and the exposure sender; later reads ask the server every time."""
-        self._closed = True
-        self._stream.close()
-        self._sender.close()
 
     def postfork(self) -> None:
-        """Start the per-process state over in a forked child (F15).
-
-        Entries are kept, untrusted: the stream that would have dropped them is the parent's, so
-        they serve only as the outage fallback until this process's stream answers again.
-        """
         self._lock = threading.Lock()
-        self._pending = set()
-        self._stream.reset_after_fork()
-        self._sender = _Sender()
-        for entry in self._cache.values():
-            entry.trusted = False
 
     # -- reads --------------------------------------------------------------
 
@@ -420,54 +304,25 @@ class Flags:
         if not self._answerable(context, key):
             return FlagDetail(default, "error", error_code="TARGETING_KEY_MISSING")
 
-        self._stream.start()
-        cache_id = _cache_key(key, context, self._config().source_id)
-        session = _session(context)
-        fresh = self._fresh(cache_id, not disable_exposure, session)
-        if fresh is not None:
-            return self._typed_read(key, fresh, default)
-
-        read = _Read(key)
-        started = self._clock()
-        trusted = self._stream.connected
-        with self._lock:
-            self._pending.add(read)
-        try:
-            if disable_exposure:
-                flag, error = self._unexposed(context, key)
-            else:
-                flag, error = self._evaluate(context, key)
-        finally:
-            with self._lock:
-                self._pending.discard(read)
-
+        cache_id = _cache_key(key, context)
+        reply, error = self._fetch(context, [key], key)
         if error is not None:
             cached = self._recall(cache_id) if error.kind in _FALLBACK_KINDS else None
             if cached is not None:
                 return self._typed_read(key, cached, default, "cached")
-            if error.status == 404:
-                # A deleted flag must not come back from the cache during a later outage.
-                self._forget(cache_id)
-                return FlagDetail(default, "error", error, error_code="FLAG_NOT_FOUND")
             return FlagDetail(default, "error", error, error_code="GENERAL")
+        flag = _parse_flag(reply, key)
         if flag is None:
-            # Only a disable_exposure read gets here: /flags/all leaves an unknown key out of its
-            # answer where /flags/evaluate would answer 404.
             self._forget(cache_id)
             return FlagDetail(default, "error", error_code="FLAG_NOT_FOUND")
         if flag.get("value") is None:
             # Off, killed or not targeted: forgotten, so an outage cannot serve the old value.
             self._forget(cache_id)
         else:
-            self._remember(
-                cache_id,
-                key,
-                flag,
-                started,
-                trusted and not read.stale,
-                not disable_exposure,
-                session,
-            )
+            self._remember(cache_id, flag)
+            variation_id = flag.get("variationId")
+            if not disable_exposure and (vid := _int_or_none(variation_id)) is not None:
+                self._expose(context, key, vid)
         return self._typed_read(key, flag, default)
 
     def _typed_read(
@@ -484,68 +339,30 @@ class Flags:
 
     def all(self, context: Any) -> FlagMap:
         if not self._answerable(context, None):
-            return self._map({}, {}, {})
+            return FlagMap({}, {}, lambda key, vid: None)
+        reply, _ = self._fetch(context, None, None)
+        flags = reply.get("flags") if isinstance(reply, dict) else None
         values: dict[str, Any] = {}
         served: dict[str, int] = {}
-        flags, _ = self._all(context, None, None)
-        for flag in flags:
-            key = flag.get("key")
-            if not isinstance(key, str) or key == "":
+        for key in flags if isinstance(flags, dict) else ():
+            flag = _parse_flag(reply, key)
+            if flag is None or not key:
                 continue
             value = flag.get("value")
             values[key] = value
             variation_id = flag.get("variationId")
-            # Nothing served, or no variation named: there is no exposure the server could record,
-            # and /flags/expose requires a variationId.
-            if (
-                value is not None
-                and isinstance(variation_id, int)
-                and not isinstance(variation_id, bool)
-            ):
-                served[key] = variation_id
-        return self._map(
-            values, served, {**self._request(context), "sessionId": context.session_id}
-        )
-
-    def _map(
-        self, values: dict[str, Any], served: dict[str, int], request: dict[str, Any]
-    ) -> FlagMap:
-        return FlagMap(values, served, lambda key, vid: self._expose(request, key, vid))
+            # Nothing served, or no variation named: there is no exposure the server could record.
+            if value is not None and (vid := _int_or_none(variation_id)) is not None:
+                served[key] = vid
+        return FlagMap(values, served, lambda key, vid: self._expose(context, key, vid))
 
     # -- cache --------------------------------------------------------------
 
-    def _fresh(
-        self, cache_id: str, exposing: bool, session: str | None
-    ) -> Mapping[str, Any] | None:
-        if not self._stream.connected:
-            return None
-        with self._lock:
-            entry = self._cache.get(cache_id)
-            connected_at = self._connected_at
-        if entry is None or not entry.trusted:
-            return None
-        if exposing and (not entry.exposed or entry.session_id != session):
-            return None
-        if entry.started < connected_at or self._clock() - entry.at > FRESH_TTL_S:
-            return None
-        return entry.flag
-
-    def _remember(
-        self,
-        cache_id: str,
-        key: str,
-        flag: Mapping[str, Any],
-        started: float,
-        trusted: bool,
-        exposed: bool,
-        session: str | None,
-    ) -> None:
+    def _remember(self, cache_id: str, flag: Mapping[str, Any]) -> None:
         """Re-inserted on every write so dict order is age order and the first key the oldest."""
         with self._lock:
             self._cache.pop(cache_id, None)
-            self._cache[cache_id] = _Entry(
-                key, flag, self._clock(), started, trusted, exposed, session
-            )
+            self._cache[cache_id] = _Entry(flag, self._clock())
             if len(self._cache) > self._cache_max:
                 del self._cache[next(iter(self._cache))]
 
@@ -563,60 +380,18 @@ class Flags:
         with self._lock:
             self._cache.pop(cache_id, None)
 
-    def _drop(self, keys: list[str]) -> None:
-        """A ``flags_changed`` event: drop the named keys at once, or everything on ``[]``."""
-        with self._lock:
-            for read in self._pending:
-                if not keys or read.key in keys:
-                    read.stale = True
-            if not keys:
-                self._cache.clear()
-            else:
-                for cache_id in [i for i, e in self._cache.items() if e.key in keys]:
-                    del self._cache[cache_id]
-            self._stream_events += 1
-
-    def _on_state(self, connected: bool) -> None:
-        with self._lock:
-            if connected:
-                self._connected_at = self._clock()
-            for read in self._pending:
-                read.stale = True
-
     # -- exposure -----------------------------------------------------------
 
-    def _expose(self, request: dict[str, Any], key: str, variation_id: int) -> None:
-        """Fire-and-forget: the read has been answered, so a lost exposure costs one data point and
-        must never cost the caller a value, a raise or a wait. After ``close()`` nothing is sent.
-        """
-        if self._closed:
-            return
-
-        def send() -> None:
-            if self._closed:
-                return
-            try:
-                self._post(_EXPOSE, {**request, "key": key, "variationId": variation_id})
-            except Exception as exc:
-                error = classify(key, exc)
-                status = "" if error.status is None else f" {error.status}"
-                self._warn_once(
-                    f"expose:{error.kind}",
-                    f'[intempt] flag exposure for "{key}" was not recorded ({error.kind}{status}); '
-                    f"further {error.kind} failures are not logged",
-                )
-
-        if not self._sender.submit(send):
-            self._warn_once(
-                "expose:full",
-                f"[intempt] flag exposure queue is full; dropping exposures (first: {key!r})",
-            )
+    def _expose(self, context: FlagContext, key: str, variation_id: int) -> None:
+        self._exposures.add(
+            identification(context), _session(context), {"key": key, "variationId": variation_id}
+        )
 
     # -- requests -----------------------------------------------------------
 
     def _answerable(self, context: Any, key: str | None) -> bool:
         """Checked here so the caller is told why, once per key, instead of a 400 per call."""
-        if isinstance(context, FlagContext) and context.has_identity(self._config().source_id):
+        if isinstance(context, FlagContext) and _present(context.user_id):
             return True
         name = "(all_flags)" if key is None else key
         hint = "" if isinstance(context, FlagContext) else "; context must be a FlagContext"
@@ -637,54 +412,45 @@ class Flags:
             self._warned.add(warn_id)
         self._config().logger.warning(message)
 
-    def _evaluate(
-        self, context: FlagContext, key: str
-    ) -> tuple[Mapping[str, Any] | None, FlagError | None]:
-        """``/flags/evaluate``: exactly one key; the server records the exposure."""
+    def _fetch(
+        self, context: FlagContext, names: list[str] | None, error_key: str | None
+    ) -> tuple[Any, FlagError | None]:
+        """One ``/v1/choose``. ``device`` is load-bearing: a null device is the SQL predicate "0"
+        server-side, false for every row. Without ``names`` the answer holds every flag."""
+        config = self._config()
+        body = {
+            "identification": identification(context),
+            "names": names,
+            "device": "all",
+            "sessionId": _session(context),
+            "exposure": False,
+        }
+        body = {k: v for k, v in body.items() if v is not None}
         try:
-            body = self._post(
-                _EVALUATE, {**self._request(context), "sessionId": context.session_id, "key": key}
+            reply = self._transport.post(
+                config.gateway_path("choose"),
+                body,
+                timeout=config.flag_timeout,
+                headers=visitor_headers(body["identification"]),
             )
         except Exception as exc:
-            return None, self._failed(classify(key, exc))
-        if not isinstance(body, dict):
-            return None, self._failed(FlagError(key=key, kind="parse"))
-        return body, None
-
-    def _unexposed(
-        self, context: FlagContext, key: str
-    ) -> tuple[Mapping[str, Any] | None, FlagError | None]:
-        """``/flags/all`` with one key: evaluates without publishing, for ``disable_exposure``."""
-        flags, error = self._all(context, [key], key)
-        if error is not None:
-            return None, error
-        return next((f for f in flags if f.get("key") == key), None), None
-
-    def _all(
-        self, context: FlagContext, keys: list[str] | None, error_key: str | None
-    ) -> tuple[list[Mapping[str, Any]], FlagError | None]:
-        try:
-            body = self._post(_ALL, {**self._request(context), "keys": keys})
-        except Exception as exc:
-            return [], self._failed(classify(error_key, exc))
-        flags = body.get("flags") if isinstance(body, dict) else None
-        if not isinstance(flags, list):
-            return [], self._failed(FlagError(key=error_key, kind="parse"))
-        return [f for f in flags if isinstance(f, dict)], None
+            return None, self._failed(classify(error_key, exc))
+        if not isinstance(reply, dict):
+            return None, self._failed(FlagError(key=error_key, kind="parse"))
+        return reply, None
 
     def _failed(self, error: FlagError) -> FlagError:
-        """A 401/403 is a misconfigured key that every later read repeats, so it is loud once per
-        client and quiet after, instead of one warning per request operators learn to filter."""
+        """A 401/403 is a misconfigured token that every later read repeats, so it is loud once
+        per client and quiet after, instead of one warning per request operators learn to
+        filter."""
         config = self._config()
         logger = config.logger
         if error.kind == "auth" and not self._auth_logged:
             self._auth_logged = True
             logger.error(
-                "[intempt] flag evaluation refused with %s: check the API key (prefix %s) and "
-                "source_id %s; serving defaults",
+                "[intempt] flag evaluation refused with %s: check the source token; "
+                "serving defaults",
                 error.status,
-                config.credentials.prefix,
-                config.source_id,
             )
         elif error.kind == "auth":
             logger.debug("[intempt] flag evaluation refused with %s; using defaults", error.status)
@@ -701,27 +467,3 @@ class Flags:
             except Exception:
                 logger.error("[intempt] on_flag_error raised", exc_info=True)
         return error
-
-    def _request(self, context: FlagContext) -> dict[str, Any]:
-        """choose-api's ``Identification`` minus ``masterId`` (Beso, 2026-11-20).
-
-        ``device`` is load-bearing: a null device is the SQL predicate "0" server-side, false for
-        every row.
-        """
-        source_id = self._config().source_id
-        return {
-            "identification": compact(
-                {
-                    "userId": context.user_id,
-                    "profileId": context.profile_id,
-                    "sourceId": str(source_id) if source_id else None,
-                }
-            ),
-            "device": "all",
-        }
-
-    def _post(self, route: str, body: dict[str, Any]) -> Any:
-        config = self._config()
-        return self._transport.post(
-            config.project_path(route), compact(body), timeout=config.flag_timeout
-        )

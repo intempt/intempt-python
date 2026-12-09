@@ -13,10 +13,8 @@ ticket.
 Reads credentials from the environment, or from a gitignored `.env.local` beside
 the repository root:
 
-    INTEMPT_E2E_API_KEY     a PUBLIC key for a throwaway staging project
-    INTEMPT_E2E_ORG
-    INTEMPT_E2E_PROJECT
-    INTEMPT_E2E_SOURCE_ID
+    INTEMPT_E2E_TOKEN       the 24-character source token of a backend-type source
+    INTEMPT_E2E_TRACK_ONLY  optional: skip consent and recommend (routes not on the gateway yet)
     INTEMPT_E2E_USER_ID     a stable pre-existing test profile
     INTEMPT_E2E_ACCOUNT_ID  a stable test account          (optional)
     INTEMPT_E2E_FEED_ID     a real feed id                 (optional)
@@ -70,10 +68,9 @@ loaded_count = load_env_file(Path(__file__).resolve().parent.parent / ".env.loca
 
 # --- inputs -----------------------------------------------------------------
 
-API_KEY = os.environ.get("INTEMPT_E2E_API_KEY", "")
-ORG = os.environ.get("INTEMPT_E2E_ORG", "")
-PROJECT = os.environ.get("INTEMPT_E2E_PROJECT", "")
-SOURCE_ID = os.environ.get("INTEMPT_E2E_SOURCE_ID") or None
+TOKEN = os.environ.get("INTEMPT_E2E_TOKEN", "")
+#: Until the gateway serves /v1/consents and /v1/feeds, set this to run the track steps only.
+TRACK_ONLY = bool(os.environ.get("INTEMPT_E2E_TRACK_ONLY"))
 USER_ID = os.environ.get("INTEMPT_E2E_USER_ID") or None
 ACCOUNT_ID = os.environ.get("INTEMPT_E2E_ACCOUNT_ID") or None
 FEED_ID = os.environ.get("INTEMPT_E2E_FEED_ID") or None
@@ -86,9 +83,9 @@ FEED_FIELDS = [
     if field.strip()
 ]
 
-if not API_KEY or not ORG or not PROJECT:
+if not TOKEN:
     print(
-        "INTEMPT_E2E_API_KEY, INTEMPT_E2E_ORG and INTEMPT_E2E_PROJECT are required.\n"
+        "INTEMPT_E2E_TOKEN is required.\n"
         "Set them in the environment or in a gitignored .env.local at the repo root.",
         file=sys.stderr,
     )
@@ -120,10 +117,7 @@ print("  " + "-" * 76 + "\n")
 failures: list[DeliveryFailure] = []
 
 client = Intempt(
-    org=ORG,
-    project=PROJECT,
-    api_key=API_KEY,
-    source_id=SOURCE_ID,
+    token=TOKEN,
     host=HOST,
     scheme=SCHEME,
     on_delivery_failure=failures.append,
@@ -176,10 +170,10 @@ def skip(name: str, why: str) -> None:
 
 # --- writes -----------------------------------------------------------------
 
-# A 401 here means the Basic auth header is rejected, which is the single most
+# A 401 here means the Source token is rejected, which is the single most
 # important thing this test exists to prove.
 step(
-    "identify (proves Basic auth is accepted)",
+    "identify (proves the Source token is accepted)",
     lambda: client.identify(user_id=user_id, traits={"source": "sdk-e2e"}),
 )
 
@@ -249,18 +243,21 @@ step(
 # /consents/data takes epoch SECONDS while /track takes milliseconds. Sending
 # milliseconds here lands past 2040 and is silently rewritten, so this step is
 # the only proof the SDK gets the unit right.
-step(
-    "consent.grant (proves epoch-seconds timestamps)",
-    lambda: client.consent.grant(user_id=user_id, category="marketing"),
-)
-step(
-    "consent.revoke",
-    lambda: client.consent.revoke(user_id=user_id, reason="sdk-e2e teardown"),
-)
+if TRACK_ONLY:
+    skip("consent", "INTEMPT_E2E_TRACK_ONLY: /v1/consents/data not on the gateway yet")
+else:
+    step(
+        "consent.grant (proves epoch-seconds timestamps)",
+        lambda: client.consent.grant(user_id=user_id, category="marketing"),
+    )
+    step(
+        "consent.revoke",
+        lambda: client.consent.revoke(user_id=user_id, reason="sdk-e2e teardown"),
+    )
 
 # --- reads ------------------------------------------------------------------
 
-if FEED_ID:
+if FEED_ID and not TRACK_ONLY:
 
     def real_feed() -> str:
         items = client.recommend(user_id=user_id, feed_id=FEED_ID, fields=FEED_FIELDS, limit=3)
@@ -279,7 +276,7 @@ if FEED_ID:
 
     step("recommend (unknown feed is rejected)", unknown_feed)
 else:
-    skip("recommend", "no INTEMPT_E2E_FEED_ID")
+    skip("recommend", "TRACK_ONLY or no INTEMPT_E2E_FEED_ID")
 
 # --- buffered mode ----------------------------------------------------------
 
@@ -287,10 +284,7 @@ else:
 def buffered() -> str:
     buffered_failures: list[DeliveryFailure] = []
     buffered_client = Intempt(
-        org=ORG,
-        project=PROJECT,
-        api_key=API_KEY,
-        source_id=SOURCE_ID,
+        token=TOKEN,
         host=HOST,
         scheme=SCHEME,
         batch=BatchOptions(size=50, flush_ms=60_000, max_queue=1_000),

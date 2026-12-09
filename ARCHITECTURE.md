@@ -30,24 +30,25 @@ Identical across all three, allowing for language idiom (`snake_case` in Python,
 
 | call | endpoint |
 | ---- | -------- |
-| `track(event, options)` | `POST …/sources/{sourceId}/track` |
+| `track(event, options)` | `POST /v1/track` |
 | `track_batch(events)` | same, chunked at `max_request_events` |
 | `identify(options)` | same, reserved event `Identify` |
 | `group(options)` | same, reserved event `Identify` |
-| `consent.grant(options)` / `consent.revoke(options)` | `POST …/consents/data` |
-| `ecommerce.product_viewed / added_to_cart / ordered` | `POST …/track` |
-| `recommend(options)` | `POST …/feeds/{feedId}/data` |
-| `choose(context, names=, groups=)` | `POST …/optimization/choose-api` |
-| `variation` / `variation_detail` / typed `*_variation` | `POST …/flags/evaluate` (`/flags/all` with `disable_exposure`) |
-| `all_flags(context)` | `POST …/flags/all`; first read of a served key `POST …/flags/expose` |
-| flag cache invalidation | `GET …/flags/stream` (one SSE connection per process) |
+| `consent.grant(options)` / `consent.revoke(options)` | `POST /v1/consents/data` |
+| `ecommerce.product_viewed / added_to_cart / ordered` | `POST /v1/track` |
+| `recommend(options)` | `POST /v1/feeds/{feedId}/data` (feed id URL-encoded) |
+| `choose(context, names=, groups=)` | `POST /v1/choose`, always `exposure: false`; exposure queued when a choice's `body` is read |
+| `variation` / `variation_detail` / typed `*_variation` | `POST /v1/choose` with `names: [key]`; value read from the answer's `flags` map; exposure queued on read |
+| `all_flags(context)` | `POST /v1/choose` with no `names`; first read of a served key queues its exposure |
+| exposures (choices and flags) | batched `POST /v1/expose`, at most 100 items per request, 1 s timer, flushed by `flush()` / `close()` |
 | `postfork()` | — |
 | `opt_in()` / `opt_out()` / `is_opted_in()` / `has_opted_out()` | — |
 | `flush()` / `close()` | — |
 | `set_config(patch)` / `config` / `buffered` | — |
 
-Base path is `{path}/v1/{org}/projects/{project}`. Without a `source_id` the track
-path is `…/track` rather than `…/sources/{id}/track`.
+Every request carries `Authorization: Source <token>` and no org, project or `sourceId`: the
+gateway resolves them from the token (contracts.md C-7.2b). `path`, if set, prefixes `/v1`.
+The choose answer's `flags` shape is unverified until audience-service builds it.
 
 ### Deliberately absent
 

@@ -16,7 +16,7 @@ import sys
 
 import pytest
 
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply
+from tests.conftest import TOKEN, Reply
 from tests.test_example_app import SRC, _find
 
 #: Spawns a subprocess per test. Excluded from the mutation run; see pyproject.
@@ -32,10 +32,7 @@ def run(server: object, **overrides: str) -> subprocess.CompletedProcess[str]:
         "PATH": "/usr/bin:/bin",
         "PYTHONPATH": str(SRC),
         "PYTHONUNBUFFERED": "1",
-        "INTEMPT_ORG": ORG,
-        "INTEMPT_PROJECT": PROJECT,
-        "INTEMPT_API_KEY": API_KEY,
-        "INTEMPT_SOURCE_ID": SOURCE,
+        "INTEMPT_TOKEN": TOKEN,
         "INTEMPT_USER_ID": USER,
         "INTEMPT_HOST": server.host,  # type: ignore[attr-defined]
         "INTEMPT_SCHEME": "http",
@@ -79,7 +76,7 @@ class TestBareSample:
 
         assert server.requests
         for request in server.requests:
-            assert request.headers.get("authorization", "").startswith("Basic ")
+            assert request.headers.get("authorization") == f"Source {TOKEN}"
             assert request.headers.get("x-intempt-lib", "").startswith("intempt-python/")
 
     def test_it_sends_the_identify_track_group_and_commerce_calls(self, server):
@@ -91,27 +88,19 @@ class TestBareSample:
         for expected in ("purchase", "acme-inc", "sku-1", "marketing"):
             assert expected in blob, f"{expected!r} never reached the wire"
 
-    def test_the_source_id_keeps_all_nineteen_digits(self, server):
-        server.expect(*[Reply(status=200, body="{}") for _ in range(20)])
-
-        run(server)
-
-        blob = "".join(str(request.body) + request.path for request in server.requests)
-        assert SOURCE in blob, "a numeric round trip would have dropped the last digits"
-
     def test_missing_environment_exits_two_and_says_what_is_missing(self, server):
-        result = run(server, INTEMPT_API_KEY="")
+        result = run(server, INTEMPT_TOKEN="")
 
         assert result.returncode == 2
-        assert "INTEMPT_API_KEY" in result.stderr
+        assert "INTEMPT_TOKEN" in result.stderr
         assert server.requests == [], "nothing may be sent without a credential"
 
     def test_a_bad_argument_exits_two_rather_than_one(self, server):
-        # An empty org is refused at construction, before any request.
-        result = run(server, INTEMPT_ORG="   ")
+        # A malformed token is refused at construction, before any request.
+        result = run(server, INTEMPT_TOKEN="short")
 
         assert result.returncode == 2
-        assert "bad arguments" in result.stderr or "org" in result.stderr
+        assert "bad arguments" in result.stderr or "token" in result.stderr
         assert server.requests == []
 
     def test_an_api_failure_exits_one_and_reports_the_status(self, server):

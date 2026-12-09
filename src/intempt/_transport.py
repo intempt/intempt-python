@@ -12,7 +12,6 @@ Licensed under the Apache License, Version 2.0.
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import email.utils
 import http.client
@@ -20,57 +19,15 @@ import json
 import socket
 import threading
 import time
-from collections.abc import Callable
-from typing import Any, NoReturn
+from collections.abc import Mapping
+from typing import Any
 
 from ._config import ResolvedConfig
-from ._errors import IntemptApiError, IntemptConfigError
+from ._errors import IntemptApiError
+from ._source_token import SourceTokenCredentials
 
 LIB_NAME = "intempt-python"
 LIB_HEADER = "X-Intempt-Lib"
-
-#: The flag stream sends a comment heartbeat every 15 s (FlagStreamHandler), so three missed beats
-#: mean a dead peer that never sent a FIN; the same bound as intempt-node's STREAM_IDLE_MS.
-STREAM_IDLE_S = 45.0
-
-
-class ApiKeyCredentials:
-    """Holds the key and hands out only the encoded header.
-
-    The secret is stored on a private attribute and the class overrides every
-    method that would otherwise print it. Python has no true private state, so
-    this is a guardrail rather than a wall — but it stops the credential landing
-    in a traceback, a log line or a debugger repr, which is where it actually
-    leaks.
-    """
-
-    __slots__ = ("_header", "_prefix")
-
-    def __init__(self, api_key: str) -> None:
-        if not isinstance(api_key, str) or "." not in api_key:
-            raise IntemptConfigError('api_key must be a public API key in "<prefix>.<secret>" form')
-        prefix, _, secret = api_key.partition(".")
-        if not prefix or not secret:
-            raise IntemptConfigError('api_key must be a public API key in "<prefix>.<secret>" form')
-        encoded = base64.b64encode(f"{prefix}:{secret}".encode()).decode()
-        self._header = f"Basic {encoded}"
-        self._prefix = prefix
-
-    def authorization_header(self) -> str:
-        return self._header
-
-    @property
-    def prefix(self) -> str:
-        """The public half, safe to log; it is what tells an operator which key was refused."""
-        return self._prefix
-
-    def __repr__(self) -> str:
-        return f"ApiKeyCredentials(prefix={self._prefix!r}, secret=<redacted>)"
-
-    __str__ = __repr__
-
-    def __reduce__(self) -> NoReturn:  # pragma: no cover - pickling a credential is a mistake
-        raise TypeError("ApiKeyCredentials is not serialisable")
 
 
 def parse_retry_after(value: str | None) -> int | None:
@@ -103,7 +60,7 @@ def parse_retry_after(value: str | None) -> int | None:
 class Transport:
     """Owns the connection pool. One instance per client."""
 
-    def __init__(self, config: ResolvedConfig, credentials: ApiKeyCredentials) -> None:
+    def __init__(self, config: ResolvedConfig, credentials: SourceTokenCredentials) -> None:
         self._config = config
         self._credentials = credentials
         self._lock = threading.Lock()
@@ -189,7 +146,14 @@ class Transport:
         conn.request("POST", path, body=payload, headers=headers)
         return conn.getresponse()
 
-    def post(self, path: str, body: Any, *, timeout: float | None = None) -> Any:
+    def post(
+        self,
+        path: str,
+        body: Any,
+        *,
+        timeout: float | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> Any:
         """POST JSON, return the decoded body. Raises IntemptApiError on failure.
 
         ``timeout`` replaces the configured one for this request and also bounds the wait for a
@@ -198,6 +162,7 @@ class Transport:
         """
         payload = json.dumps(body, default=_json_default).encode("utf-8")
         headers = {
+            **(headers or {}),
             "Content-Type": "application/json",
             "Content-Length": str(len(payload)),
             "Authorization": self._credentials.authorization_header(),
@@ -277,128 +242,10 @@ class Transport:
             # failure to report.
             return raw
 
-    def open_stream(
-        self,
-        path: str,
-        on_open: Callable[[], None],
-        on_message: Callable[[str, str], None],
-        on_close: Callable[[], None],
-    ) -> StreamHandle:
-        """GET a server-sent-event stream on its own connection and daemon thread.
-
-        Outside the pool and the request slots: a stream holds its connection for as long as it is
-        open, and with ``max_concurrent_requests=1`` a pooled one would block every other request.
-        ``on_close`` fires once when the stream ends on its own (refused, ended, idle past
-        STREAM_IDLE_S, or a network error); ``StreamHandle.close()`` ends it without firing it.
-        """
-        with self._lock:
-            config = self._config
-        headers = {
-            "Accept": "text/event-stream",
-            "Cache-Control": "no-cache",
-            "Authorization": self._credentials.authorization_header(),
-            LIB_HEADER: f"{LIB_NAME}/{_version()}",
-        }
-        conn = self._new_connection(config, STREAM_IDLE_S)
-        handle = StreamHandle(conn, path, headers, config.logger, on_open, on_message, on_close)
-        threading.Thread(target=handle.run, name="intempt-flag-stream", daemon=True).start()
-        return handle
-
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._drop_idle()
-
-
-class StreamHandle:
-    """One open stream. The reader runs on its own thread; ``close()`` may come from any other."""
-
-    def __init__(
-        self,
-        conn: http.client.HTTPConnection,
-        path: str,
-        headers: dict[str, str],
-        logger: Any,
-        on_open: Callable[[], None],
-        on_message: Callable[[str, str], None],
-        on_close: Callable[[], None],
-    ) -> None:
-        self._conn = conn
-        self._path = path
-        self._headers = headers
-        self._logger = logger
-        self._on_open = on_open
-        self._on_message = on_message
-        self._on_close = on_close
-        self._lock = threading.Lock()
-        self._finished = False
-        self._sock: socket.socket | None = None
-
-    def close(self) -> None:
-        self._finish(notify=False)
-
-    def _finish(self, *, notify: bool) -> None:
-        with self._lock:
-            if self._finished:
-                return
-            self._finished = True
-        # shutdown() before close(): close() alone does not wake a reader blocked in recv on
-        # another thread. The socket kept at connect, not conn.sock: getresponse() drops conn.sock
-        # for a response that ends with the connection, which an event stream always does.
-        sock = self._sock
-        if sock is not None:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-        _close_quietly(self._conn)
-        if notify:
-            self._on_close()
-
-    def run(self) -> None:
-        try:
-            self._conn.connect()
-            with self._lock:
-                self._sock = self._conn.sock
-                closed = self._finished
-            if closed:
-                _close_quietly(self._conn)
-                return
-            self._conn.request("GET", self._path, headers=self._headers)
-            response = self._conn.getresponse()
-            if response.status != 200:
-                self._logger.debug("[intempt] flag stream refused with %s", response.status)
-                return
-            self._on_open()
-            self._read(response)
-        except Exception:
-            # Every way a stream ends is the same to the caller: closed, reconnect later.
-            pass
-        finally:
-            self._finish(notify=True)
-
-    def _read(self, response: http.client.HTTPResponse) -> None:
-        event = ""
-        data: list[str] = []
-        while not self._finished:
-            raw = response.readline()
-            if not raw:
-                return
-            line = raw.decode("utf-8", errors="replace").rstrip("\n").rstrip("\r")
-            if line == "":
-                if data:
-                    self._dispatch(event or "message", "\n".join(data))
-                event = ""
-                data = []
-            elif line.startswith("event:"):
-                event = line[6:].strip()
-            elif line.startswith("data:"):
-                value = line[5:]
-                data.append(value[1:] if value.startswith(" ") else value)
-
-    def _dispatch(self, event: str, data: str) -> None:
-        try:
-            self._on_message(event, data)
-        except Exception:
-            self._logger.error("[intempt] flag stream handler raised", exc_info=True)
 
 
 def _close_quietly(conn: http.client.HTTPConnection) -> None:

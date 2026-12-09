@@ -7,12 +7,12 @@ Licensed under the Apache License, Version 2.0.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ._errors import IntemptConfigError
+from ._source_token import SourceTokenCredentials
 from ._util import assert_logger
 
 DEFAULT_HOST = "api.intempt.com"
@@ -24,7 +24,20 @@ DEFAULT_MAX_REQUEST_EVENTS = 50
 DEFAULT_MAX_CONCURRENT_REQUESTS = 1
 
 #: Options fixed at construction because the connection pool is built once.
-_FIXED = ("org", "project", "api_key", "source_id", "batch", "keep_alive")
+_FIXED = ("token", "batch", "keep_alive")
+
+#: Credentials and identifiers the short-token SDK no longer takes: the gateway resolves org,
+#: project and source from the token (plan.md Decisions 6 Dec 7, 19). Refused, never ignored.
+REMOVED_OPTIONS = ("org", "project", "api_key", "source_id")
+
+
+def reject_removed(options: Mapping[str, Any], where: str) -> None:
+    removed = [name for name in REMOVED_OPTIONS if name in options]
+    if removed:
+        raise IntemptConfigError(
+            f"{where}: {', '.join(removed)} no longer exist. Pass only the source token: "
+            "Intempt(token)"
+        )
 
 
 @dataclass(frozen=True)
@@ -47,15 +60,8 @@ class BatchOptions:
 
 @dataclass(frozen=True)
 class ResolvedConfig:
-    org: str
-    project: str
-    #: The credential, never the raw key.
-    #:
-    #: This used to be ``api_key: str``, which meant ``repr(client.config)`` —
-    #: and anything that logs a config, including most exception reporters —
-    #: printed the secret in full. Holding only the encoded form removes the one
-    #: leak the SDK controls. The same defect appeared independently in the PHP
-    #: SDK, which is why all three now carry a guard test for it.
+    #: The credential, never the raw token: ``repr(client.config)`` and anything that logs a
+    #: config, including most exception reporters, would otherwise print the secret in full.
     credentials: Any
     host: str = DEFAULT_HOST
     port: int | None = None
@@ -65,7 +71,6 @@ class ResolvedConfig:
     flag_timeout: float = DEFAULT_FLAG_TIMEOUT
     keep_alive: bool = True
     debug: bool = False
-    source_id: str | None = None
     batch: BatchOptions | None = None
     max_request_events: int = DEFAULT_MAX_REQUEST_EVENTS
     max_concurrent_requests: int = DEFAULT_MAX_CONCURRENT_REQUESTS
@@ -77,12 +82,9 @@ class ResolvedConfig:
     #: swallowed and logged; the caller still gets its default.
     on_flag_error: Any = None
 
-    def project_path(self, suffix: str) -> str:
-        from urllib.parse import quote
-
-        org = quote(self.org, safe="")
-        project = quote(self.project, safe="")
-        return f"{self.path}/v1/{org}/projects/{project}{suffix}"
+    def gateway_path(self, route: str) -> str:
+        """``<path>/v1/<route>``: the short gateway routes, no org or project (C-7.2b)."""
+        return f"{self.path}/v1/{route}"
 
 
 def _split_host(host: str) -> tuple[str, int | None]:
@@ -107,18 +109,6 @@ def _split_host(host: str) -> tuple[str, int | None]:
     return hostname, port
 
 
-_LONG_MAX = "9223372036854775807"
-
-
-def _is_positive_long(value: str) -> bool:
-    # The backend parses source_id as a Java long and requires it > 0 (INT-7455). fullmatch, not
-    # match: "$" also matches before a trailing newline. [0-9], not \d: \d accepts non-ASCII
-    # digits. Equal-length digit strings order lexicographically exactly as numerically.
-    return re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None and (
-        len(value) < len(_LONG_MAX) or value <= _LONG_MAX
-    )
-
-
 _HOOKS = ("on_delivery_failure", "on_flag_error")
 
 
@@ -134,24 +124,14 @@ def _callable_or_none(value: Any, name: str) -> Any:
     return value
 
 
-def resolve_config(**options: Any) -> ResolvedConfig:
-    """Validate and normalise constructor options."""
-    for name in ("org", "project", "api_key"):
-        value = options.get(name)
-        if not isinstance(value, str) or not value.strip():
-            raise IntemptConfigError(f'Intempt: "{name}" is required')
-
-    source_id = options.get("source_id")
-    if source_id is not None:
-        # str(), never int(). A 19-digit snowflake exceeds float precision and a
-        # numeric round trip silently addresses a different source.
-        source_id = str(source_id)
-        if not source_id.strip():
-            raise IntemptConfigError('Intempt: "source_id" must not be empty when provided')
-        if not _is_positive_long(source_id):
-            raise IntemptConfigError(
-                'Intempt: "source_id" must be a positive 64-bit integer, as a string of digits'
-            )
+def resolve_config(token: Any = None, /, **options: Any) -> ResolvedConfig:
+    """Validate and normalise constructor options. ``token`` is the bare-string form."""
+    reject_removed(options, "Intempt")
+    if token is not None and options.get("token") is not None:
+        raise IntemptConfigError(
+            'Intempt: pass the token once, as an argument or "token", not both'
+        )
+    credentials = SourceTokenCredentials(token if token is not None else options.get("token"))
 
     # None means "not supplied, use the default". An explicit empty string is a
     # mistake and is refused rather than quietly becoming the default.
@@ -184,14 +164,8 @@ def resolve_config(**options: Any) -> ResolvedConfig:
 
     hooks = {name: _callable_or_none(options.get(name), name) for name in _HOOKS}
 
-    # Imported here rather than at module scope: _transport imports _config for
-    # ResolvedConfig, so a top-level import would be circular.
-    from ._transport import ApiKeyCredentials
-
     return ResolvedConfig(
-        org=options["org"],
-        project=options["project"],
-        credentials=ApiKeyCredentials(options["api_key"]),
+        credentials=credentials,
         host=host,
         port=port,
         scheme=scheme,
@@ -200,7 +174,6 @@ def resolve_config(**options: Any) -> ResolvedConfig:
         flag_timeout=flag_timeout,
         keep_alive=bool(options.get("keep_alive", True)),
         debug=bool(options.get("debug", False)),
-        source_id=source_id,
         batch=batch,
         max_request_events=max_request_events,
         max_concurrent_requests=max_concurrent,
@@ -215,10 +188,7 @@ def merge_config(current: ResolvedConfig, patch: Mapping[str, Any]) -> ResolvedC
     The fixed options are refused rather than ignored. Accepting them silently
     left a caller believing they had changed something that never moved.
     """
-    # Subtract the fixed names before the unknown check, so a caller passing
-    # api_key gets "is fixed at construction" rather than "unknown option".
-    # api_key stopped being a ResolvedConfig field when the raw key was removed,
-    # which silently demoted it to the vaguer error.
+    reject_removed(patch, "set_config")
     known = {f.name for f in ResolvedConfig.__dataclass_fields__.values()}
     unknown = set(patch) - known - {"host"} - set(_FIXED)
     if unknown:
