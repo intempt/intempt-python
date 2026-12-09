@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import datetime as _dt
 import json
 import uuid
@@ -10,10 +9,10 @@ import uuid
 import pytest
 
 from intempt import IntemptApiError, IntemptConfigError
-from tests.conftest import API_KEY, ORG, PROJECT, SOURCE, Reply
+from tests.conftest import TOKEN, Reply
 
-TRACK_PATH = f"/v1/{ORG}/projects/{PROJECT}/sources/{SOURCE}/track"
-CONSENT_PATH = f"/v1/{ORG}/projects/{PROJECT}/consents/data"
+TRACK_PATH = "/v1/track"
+CONSENT_PATH = "/v1/consents/data"
 
 
 class TestTrack:
@@ -28,8 +27,7 @@ class TestTrack:
         assert req.headers["content-type"] == "application/json"
         assert int(req.headers["content-length"]) > 0
 
-        expected = base64.b64encode(b"pfx0123456789abcdef:sec0123456789abcdef").decode()
-        assert req.headers["authorization"] == f"Basic {expected}"
+        assert req.headers["authorization"] == f"Source {TOKEN}"
         assert req.headers["x-intempt-lib"].startswith("intempt-python/")
 
         item = req.body["track"][0]
@@ -37,11 +35,6 @@ class TestTrack:
         assert item["payload"][0]["userId"] == "u1"
         assert item["payload"][0]["data"] == {"total": 99.99}
         assert item["payload"][0]["eventId"]
-
-    def test_uses_the_sourceless_path_without_a_source_id(self, client, server):
-        c = client(source_id=None)
-        c.track("purchase", user_id="u1")
-        assert server.requests[0].path == f"/v1/{ORG}/projects/{PROJECT}/track"
 
     def test_requires_an_identifier(self, client):
         with pytest.raises(IntemptConfigError, match="one of user_id or account_id"):
@@ -198,23 +191,13 @@ class TestConsent:
         with pytest.raises(IntemptConfigError, match="user_id must be a non-empty string"):
             client().consent.grant(category="marketing")
 
-    def test_profile_id_requires_a_source_id(self, client):
-        with pytest.raises(IntemptConfigError, match="source_id must be configured"):
-            client(source_id=None).consent.grant(profile_id="p1")
-
-    def test_source_id_is_sent_as_a_string(self, client, server):
-        """Number() would round the last digits and address another source."""
-        client().consent.grant(profile_id="p1")
-        assert server.requests[0].body["sourceId"] == SOURCE
-        assert isinstance(server.requests[0].body["sourceId"], str)
-
 
 class TestRecommend:
     def test_resolves_a_user_entity(self, client, server):
         server.expect(Reply(body='{"items":[{"id":"1"}]}'))
         result = client().recommend(user_id="u1", feed_id="5292", fields=["id"])
 
-        assert server.requests[0].path == f"/v1/{ORG}/projects/{PROJECT}/feeds/5292/data"
+        assert server.requests[0].path == "/v1/feeds/5292/data"
         assert server.requests[0].body["id"] == "u1"
         assert server.requests[0].body["type"] == "user"
         assert result == {"items": [{"id": "1"}]}
@@ -347,16 +330,13 @@ class TestErrors:
                 repr(exc),
                 "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
             ]
-        secret = API_KEY.split(".")[1]
-        basic = base64.b64encode(API_KEY.replace(".", ":").encode()).decode()
         for view in views:
-            assert secret not in view
-            assert basic not in view
+            assert TOKEN not in view
 
 
 class TestNoSessionOnTrack:
     """INT-7446 (CONTRACT-R2 S5): a server SDK sends no sessionId on any write and never invents
-    one; a caller-supplied session id is accepted on flag calls only (tests/test_flags.py)."""
+    one; a caller-supplied session id is accepted on flag calls only (test_flags_choose.py)."""
 
     def test_no_write_carries_a_session_id(self, client, server):
         c = client()

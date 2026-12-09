@@ -34,11 +34,11 @@ def _intempt_imports(module: str) -> set[str]:
 @pytest.mark.parametrize(
     ("module", "allowed"),
     [
-        ("_flags", CORE | {"_flag_stream"}),
-        ("_flag_stream", set()),
-        ("_choose", CORE),
-        ("_flag_surface", CORE | {"_flags"}),
-        ("_flags_client", CORE | {"_flags", "_flag_surface"}),
+        ("_exposure", CORE),
+        ("_flags", CORE | {"_exposure"}),
+        ("_choose", CORE | {"_exposure"}),
+        ("_flag_surface", CORE | {"_flags", "_exposure"}),
+        ("_flags_client", CORE | {"_flags", "_flag_surface", "_exposure"}),
     ],
 )
 def test_a_flag_module_imports_only_the_core(module, allowed):
@@ -47,8 +47,8 @@ def test_a_flag_module_imports_only_the_core(module, allowed):
 
 @pytest.mark.parametrize("module", ["_buffer", "_delivery", "_config", "_transport", "_util"])
 def test_tracking_and_the_core_never_import_the_flag_modules(module):
-    assert not _intempt_imports(module) & {"_flags", "_flag_stream", "_choose"}
+    assert not _intempt_imports(module) & {"_flags", "_exposure", "_choose"}
 
 
 def test_the_import_reader_sees_relative_imports():
-    assert "_flag_stream" in _intempt_imports("_flags")
+    assert "_exposure" in _intempt_imports("_flags")

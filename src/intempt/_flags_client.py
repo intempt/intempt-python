@@ -14,6 +14,7 @@ from typing import Any
 
 from ._config import resolve_config
 from ._errors import IntemptConfigError
+from ._exposure import ExposureQueue
 from ._flag_surface import FlagSurface
 from ._flags import Flags
 from ._transport import Transport
@@ -33,32 +34,33 @@ class IntemptFlags(FlagSurface):
     """Flag reads on their own transport, with no event buffer, queue or exit hook.
 
     Takes the same options and credential as :class:`Intempt` minus the tracking ones. Safe to share
-    across threads; ``close()`` releases the stream and the pooled connections.
+    across threads; ``close()`` sends the queued exposures and releases the pooled connections.
     """
 
     _closed_message = (
         "Intempt flags client is closed. Calls after close() are not sent; create a new client."
     )
 
-    def __init__(self, **options: Any) -> None:
+    def __init__(self, token: Any = None, /, **options: Any) -> None:
         refused = [name for name in _TRACKING_OPTIONS if name in options]
         if refused:
             raise IntemptConfigError(
                 "IntemptFlags does not send events; remove: " + ", ".join(refused)
             )
-        self._config = resolve_config(**options)
+        self._config = resolve_config(token, **options)
         self._transport = Transport(self._config, self._config.credentials)
         self._closed = False
-        self._flags = Flags(self._transport, lambda: self._config)
+        self._exposures = ExposureQueue(self._transport, lambda: self._config)
+        self._flags = Flags(self._transport, lambda: self._config, self._exposures)
         self._register_postfork()
 
     def close(self) -> None:
-        """Stop the flag stream and release the connections. Unusable after; repeat calls do
+        """Send the queued exposures, then release the connections. Unusable after; repeat calls do
         nothing."""
         if self._closed:
             return
         self._closed = True
-        self._flags.close()
+        self._exposures.close()
         self._transport.close()
 
     def __enter__(self) -> IntemptFlags:

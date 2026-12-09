@@ -12,10 +12,11 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
 from ._config import BatchOptions, ResolvedConfig
-from ._errors import IntemptApiError, IntemptConfigError, IntemptError
-from ._flags import FlagContext, FlagDetail, FlagError, FlagErrorCode, FlagMap, FlagReason
+from ._errors import FlagError, IntemptApiError, IntemptConfigError, IntemptError
+from ._flags import FlagContext, FlagDetail, FlagErrorCode, FlagMap, FlagReason
 from ._flags_client import IntemptFlags
-from ._transport import ApiKeyCredentials, Transport
+from ._source_token import SourceTokenCredentials
+from ._transport import Transport
 
 if TYPE_CHECKING:
     from ._buffer import Buffer
@@ -52,7 +53,7 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_LAZY))
 
 
-__version__ = "4.0.0"
+__version__ = "5.0.1"
 
 __all__ = [
     "Intempt",
@@ -64,7 +65,7 @@ __all__ = [
     "DeliveryFailure",
     "FlushResult",
     "ResolvedConfig",
-    "ApiKeyCredentials",
+    "SourceTokenCredentials",
     "Transport",
     "Buffer",
     "Consent",

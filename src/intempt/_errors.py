@@ -6,7 +6,8 @@ Licensed under the Apache License, Version 2.0.
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 
 class IntemptError(Exception):
@@ -63,3 +64,19 @@ def _describe(value: Any) -> str:
     up in logs.
     """
     return type(value).__name__
+
+
+FlagErrorKind = Literal["auth", "bad_request", "server", "timeout", "network", "parse"]
+
+
+@dataclass(frozen=True)
+class FlagError:
+    """Why a read fell back to the default (INT-7454). ``key`` is None for ``all_flags``.
+
+    Lives with the core errors because both the flag evaluator and ``choose`` hand it to
+    ``on_flag_error``, and the F33 import rule keeps those two modules from importing each other.
+    """
+
+    key: str | None
+    kind: FlagErrorKind
+    status: int | None = None

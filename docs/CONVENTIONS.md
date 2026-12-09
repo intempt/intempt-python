@@ -8,10 +8,9 @@ to this repo. Where the two disagree, the contract wins and this file is the bug
 ## The rules that come from the contract
 
 - **A flag is read by key; experiments and personalizations by `choose()`** (D13, D20). `variation`
-  and friends read only flags, from the flag routes (`/flags/evaluate`, `/flags/all`,
-  `/flags/expose`, `/flags/stream`); `choose()` is the one call for `/optimization/choose-api`. A
-  flag read never falls back to choose-api: once audience-service stops serving flags there, such a
-  fallback would only ever return defaults while looking like it worked.
+  and friends read flags and `choose()` reads experiences, both from `POST /v1/choose` (flags
+  come from the answer's `flags` map by key, in one parse function). There is no `/flags/*` call,
+  no stream and no handshake (plan.md Decisions 6 Dec 17-18).
 - **`defaultValue` is REQUIRED, everywhere, and is never optional.** It is what a caller receives on
   a network failure, a timeout, an unknown key or a malformed response. A flag SDK that throws when
   the service is unreachable takes the application down with it, which is the opposite of what a
@@ -39,60 +38,37 @@ a refused request is the caller's default, returned forever, indistinguishable f
 deliberately serving it. The warning, once per key, is what makes it findable.
 
 - **The identity must be one the service can answer.** The flag routes take choose-api's
-  `Identification` and answer 400 unless it names a visitor: a non-blank `user_id`, or a non-blank
-  `profile_id` with a configured `source_id`. Otherwise `TARGETING_KEY_MISSING`.
+  `Identification` and answer 400 unless it names a visitor: a non-blank `user_id` (as intempt-node's).
+  Otherwise `TARGETING_KEY_MISSING`. The gateway supplies the source, so no `sourceId` is sent.
 - **The key must match `^[a-zA-Z0-9_-]+$`** (`fullmatch`: `$` alone also matches before a trailing
   newline). Otherwise `FLAG_NOT_FOUND`, as the server answers an unknown key.
 - **`device` is sent on every request and is load-bearing.** A null device becomes the SQL
   predicate `"0"` server-side, which is false for every row, so omitting it returns nothing rather
-  than an error. `tests/test_flags.py` asserts it goes over the wire.
+  than an error. `tests/test_flags_choose.py` asserts it goes over the wire.
 
 `session_id` is never an identifier. On a flag read it is recorded on the exposure; on `choose()`
 it also gates a `once` / `once_per_visit` experience, so without one the second read of such an
 experience returns nothing.
 
-## Cache, stream and fork (F15)
+## Cache, exposure and fork (F15)
 
-One `/flags/stream` connection and one cache per process. While the stream is connected, an answer
-younger than 60 s is served without asking, because a `flags_changed` event drops the named keys at
-once; without a stream every read asks. A read that fails for a reason that may recover (timeout,
-network, 408, 429, 5xx, unparseable) serves the last-known value for up to 24 h with reason
-`cached`; a 404 forgets it. At most 10,000 entries, oldest dropped. Flag and choose reads use
-`flag_timeout` (2 s), tracking keeps `timeout` (10 s), and a flag read waits for a request slot no
-longer than its own timeout.
+One cache per process, used only as the outage fallback: a read that fails for a reason that may
+recover (timeout, network, 408, 429, 5xx, unparseable) serves the last-known value for up to 24 h
+with reason `cached`; a missing key forgets it. At most 10,000 entries, oldest dropped. Flag and
+choose reads use `flag_timeout` (2 s), tracking keeps `timeout` (10 s).
 
-A pre-fork server copies the parent's stream state into each worker but not its reader thread, so
-`Intempt.postfork()` starts the flag state and the connection pool over; it also runs by itself
-after `os.fork()` on POSIX. It also starts the event buffer over, empty, with a new timer: events
-queued before the fork are the parent's to send, so a child that kept them would send them twice.
+Exposure is sent when code reads a variant or flag value, never on fetch: one daemon thread posts
+batches to `/v1/expose`, so a read never waits on the network. `flush()` and `close()` send what is
+queued; nothing is queued after `close()`.
+
+`Intempt.postfork()` starts the connection pool and the exposure queue over (queued items are the
+parent's to send) and the event buffer with a new timer; it also runs by itself after `os.fork()`
+on POSIX.
 
 ## Credentials
 
-**What this SDK does, which is the only part settled here.** One `api_key` in `<prefix>.<secret>`
-form serves ingest and evaluation alike, sent as HTTP **Basic** — not Bearer — on every request
-including the flag routes and `POST /optimization/choose-api`. Never log the credential and never put it in a URL.
-
-**What is NOT settled: whether evaluation should require a credential distinct from the ingest
-one.** An earlier draft of this file asserted that the endpoint takes a *server* credential and
-refuses a public key. That assertion is withdrawn: it was never verified against the service, and
-it contradicted this SDK's own transport, which accepts a key its error text calls public and then
-sends it to that endpoint. If it had been true, the flag surface could not work at all.
-
-The question behind it is real — the evaluation response describes how every experience in the
-project targets, which is not obviously public — but it is a **product decision about the
-credential model, and it is unruled**. It is not settleable inside an SDK repo, and this file must
-not settle it by describing a rule nobody made. **Owner: Sid.** Until it is ruled, treat the
-paragraph above as the contract and do not re-add a claim about what the endpoint refuses without
-a reading of the service's security configuration to cite.
-
-## Python specifics
-
-- **Naming follows the language, not the contract's spelling.** The contract's `allFlags` is
-  `all_flags` here, `variationDetail` is `variation_detail` (public since INT-7454),
-  `onFlagError` is `on_flag_error`, `onDeliveryFailure` is `on_delivery_failure` and
-  `disableExposure` is `disable_exposure`; the shape is identical, the case is not. A contract
-  `shutdown()` is `close()` here, the name this SDK already had.
-- **The mutation threshold is 70, not 85.** That is a measured decision, not an oversight: mutmut's
-  operator set produces a materially different denominator from Stryker's and Infection's, and 70 here
-  was the level at which surviving mutants were genuinely equivalent rather than untested. Raising it
-  to match the others without re-measuring would be cargo-culting a number across tools.
+One credential: the 24-character short source token (lowercase Crockford base32, no dots), sent as
+`Authorization: Source <token>` on every request (contracts.md C-7.2b). It is a backend-type
+source's secret: never log it, never put it in a URL, never ship it in an app or a page. The wrong
+channel is refused by the auth service (403). API keys, org, project and `source_id` are removed
+(plan.md Decisions 6 Dec 7).
