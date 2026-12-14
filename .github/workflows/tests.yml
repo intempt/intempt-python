@@ -20,6 +20,7 @@ jobs:
   # depending on the channel they arrive through — silently, because each side is
   # internally consistent. Runs without install so it cannot be skipped.
   bucketing:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     name: Server-only bucketing
     runs-on: intempt-ubuntu-github-runner
     steps:
@@ -33,6 +34,7 @@ jobs:
           GUARD_SRC: src
 
   test:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: intempt-ubuntu-github-runner
     strategy:
       fail-fast: false
@@ -66,6 +68,7 @@ jobs:
     #
     # 3.12 specifically: mutmut needs libcst, and libcst has no prebuilt wheel
     # for 3.14 yet, so it tries to compile Rust and fails.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: intempt-ubuntu-github-runner
     # The last green run took 35 min. Without a limit a hung step runs to GitHub's 6 h default.
     timeout-minutes: 60
