@@ -67,6 +67,28 @@ def test_reading_the_body_queues_one_exposure_once(client, server):
     assert expose.body["sessionId"] == "s-1"
 
 
+def test_reading_the_body_forwards_the_variant_key(client, server):
+    c = client()
+    server.expect(_reply(_row(experience=5, variant=6, variantKey="hero-key-1")))
+    choice = c.choose(CTX, names=["hero"])[0]
+    assert choice.variant_key == "hero-key-1"
+    assert choice.body == "<b>"
+    c.close()
+    assert _exposed(server) == [
+        {"experienceId": 5, "variantId": 6, "variantKey": "hero-key-1"}
+    ]
+
+
+def test_a_row_without_a_variant_key_keeps_the_exposure_shape(client, server):
+    c = client()
+    server.expect(_reply(_row(experience=5, variant=6)))
+    choice = c.choose(CTX, names=["hero"])[0]
+    assert choice.variant_key is None
+    assert choice.body == "<b>"
+    c.close()
+    assert _exposed(server) == [{"experienceId": 5, "variantId": 6}]
+
+
 def test_repr_and_equality_do_not_expose(client, server):
     c = client()
     server.expect(_reply(_row()))
