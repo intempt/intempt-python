@@ -56,6 +56,7 @@ class Choice:
         "group",
         "experience_id",
         "variant_id",
+        "variant_key",
         "reason",
         "_body",
         "_on_read",
@@ -71,12 +72,14 @@ class Choice:
         variant_id: int | None = None,
         reason: str | None = None,
         *,
+        variant_key: str | None = None,
         on_read: Callable[[], None] | None = None,
     ) -> None:
         self.name = name
         self.group = group
         self.experience_id = experience_id
         self.variant_id = variant_id
+        self.variant_key = variant_key
         self.reason = reason
         self._body = body
         self._on_read = on_read
@@ -96,6 +99,7 @@ class Choice:
             self.group,
             self.experience_id,
             self.variant_id,
+            self.variant_key,
             self.reason,
             self._body,
         )
@@ -188,15 +192,20 @@ class Choose:
             return None
         experience_id = _int_or_none(row.get("experienceId"))
         variant_id = _int_or_none(row.get("variantId"))
+        variant_key = _str_or_none(row.get("variantKey"))
         on_read = None
         if not disable_exposure and experience_id is not None and variant_id is not None:
             who = identification(context)
             session = getattr(context, "session_id", None)
 
             def on_read() -> None:
-                self._exposures.add(
-                    who, session, {"experienceId": experience_id, "variantId": variant_id}
-                )
+                item: dict[str, Any] = {
+                    "experienceId": experience_id,
+                    "variantId": variant_id,
+                }
+                if variant_key is not None:
+                    item["variantKey"] = variant_key
+                self._exposures.add(who, session, item)
 
         return Choice(
             name=name,
@@ -204,6 +213,7 @@ class Choose:
             group=_str_or_none(row.get("group")),
             experience_id=experience_id,
             variant_id=variant_id,
+            variant_key=variant_key,
             reason=_str_or_none(row.get("reason")),
             on_read=on_read,
         )

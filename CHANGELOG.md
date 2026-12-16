@@ -1,5 +1,12 @@
 # Changelog
 
+## 5.1.0 — 2026-12-16
+
+### Added
+
+- `choose` reads `variantKey` from each `/v1/choose` row (str or None) as `Choice.variant_key`; the
+  exposure item sends `variantKey` with `variantId` when present. A row without it sends the same item as before.
+
 ## 5.0.0 — 2026-12-06 — breaking
 
 The SDK takes only the per-source short token and calls the short gateway routes

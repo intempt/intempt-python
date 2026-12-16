@@ -53,7 +53,7 @@ def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_LAZY))
 
 
-__version__ = "5.0.1"
+__version__ = "5.1.0"
 
 __all__ = [
     "Intempt",

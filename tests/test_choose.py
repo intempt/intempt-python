@@ -97,6 +97,7 @@ class TestTheAnswer:
                     "body": {"title": "Hi"},
                     "experienceId": 12,
                     "variantId": 34,
+                    "variantKey": "hero-key-1",
                     "reason": "targeted",
                 }
             )
@@ -108,6 +109,7 @@ class TestTheAnswer:
                 body={"title": "Hi"},
                 experience_id=12,
                 variant_id=34,
+                variant_key="hero-key-1",
                 reason="targeted",
             )
         ]
@@ -128,6 +130,7 @@ class TestTheAnswer:
                     "body": 1,
                     "experienceId": "12",
                     "variantId": True,
+                    "variantKey": 7,
                     "reason": 3,
                 }
             )
