@@ -74,9 +74,7 @@ def test_reading_the_body_forwards_the_variant_key(client, server):
     assert choice.variant_key == "hero-key-1"
     assert choice.body == "<b>"
     c.close()
-    assert _exposed(server) == [
-        {"experienceId": 5, "variantId": 6, "variantKey": "hero-key-1"}
-    ]
+    assert _exposed(server) == [{"experienceId": 5, "variantId": 6, "variantKey": "hero-key-1"}]
 
 
 def test_a_row_without_a_variant_key_keeps_the_exposure_shape(client, server):
